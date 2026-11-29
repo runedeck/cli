@@ -48,7 +48,7 @@ The record of a tag request holds `"kind": "tag"`, `"tag": "<TAG>"`, the commit'
 | The signer reads the tag back | `git rev-parse refs/tags/<TAG>`, `git cat-file -t <object>`, `git rev-parse <object>^{commit}` |
 | The signer verifies the tag | `git verify-tag --raw <object>` with the same gpg pins, and the fingerprint looked up in `KEYS` of `refs/remotes/origin/<main\|master\|trunk>` |
 | The signer takes back a bad tag | `git update-ref -d refs/tags/<TAG> <object>` |
-| The signer pushes | `git push --no-follow-tags --no-signed --recurse-submodules=no origin refs/tags/<TAG>:refs/tags/<TAG>` with the transport pins of the queue: no hooks, plain `ssh`, no askpass, the system and user credential helpers, and `gh auth git-credential`. The three options override `push.followTags`, `push.gpgSign`, and `push.recurseSubmodules`, so the push sends that one tag and runs no gpg program |
+| The signer pushes | `git push --no-follow-tags --no-signed --recurse-submodules=no origin <object>:refs/tags/<TAG>` with the transport pins of the queue: no hooks, plain `ssh`, no askpass, the system and user credential helpers, and `gh auth git-credential`. `<object>` is the id of the tag object that the signer verified, so a ref that moved after the check changes nothing that is sent. The three options override `push.followTags`, `push.gpgSign`, and `push.recurseSubmodules`, so the push sends that one tag and runs no gpg program |
 
 The owner's program and key come from `signing.backends.gpg.program` and `signing.key` at the user scope of the jj config, as they do for `jj sign`. Without a `signing.key`, git selects the key, and the `KEYS` check refuses a signature from any other key.
 
@@ -66,7 +66,7 @@ The owner's program and key come from `signing.backends.gpg.program` and `signin
 - Queue refusals: `<TAG> is not a tag name git accepts`, `no commit <COMMIT> in <workspace>: name a commit id or a bookmark`, `commit <short id> is on no bookmark and no remote branch: tag a commit that a branch holds`, `tag <TAG> already has request <id>: drop it or let it go stale`.
 - The view has `tag`, `commit` with the author and the subject on the next line, `workspace`, `push to origin`, `proof`, `kept`, and `exit`. The prompt is `sign tag <TAG> on <short id>? [y/N]`. A decline reports `declined`.
 - Before the key: `stale: origin already has tag <TAG> at <short id>`, `cannot read the tags of origin: <error>`, `no credential for <url>: ...`. The request stays current.
-- After the key: `signature from key <fingerprint> is not in KEYS. The tag was removed`, `<short id> is not an annotated tag`, `tag object <short id> does not name commit <short id>`, and `tag <TAG> is signed at <short id> and not pushed: <error>. Push it with git push origin refs/tags/<TAG>`. Each is recorded as a failure.
+- After the key: `signature from key <fingerprint> is not in KEYS. The tag was removed`, `<short id> is not an annotated tag`, `tag object <short id> does not name commit <short id>`, and `tag <TAG> is signed at <short id> and not pushed: <error>. Push it with git push origin <object>:refs/tags/<TAG>`. Each is recorded as a failure.
 - `--json` on `queue --tag` prints `"kind": "tag"` and `"tag"`, and no `"bookmark"`. `--json` on `next` and `all` prints `"tag"`, `"commit"` (the tagged commit), `"object"` (the tag object), and `"pushed": "origin"`.
 
 ## Removed commands and code

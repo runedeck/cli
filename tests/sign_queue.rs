@@ -42,7 +42,9 @@ const OWNER_FINGERPRINT: &str = "29DD2145CE7A818929459B2649F08103D3DA399E";
 /// fingerprint. git signs a tag with `--status-fd=2 -bsau <key>` and needs
 /// the `SIG_CREATED` status line: that call honors the fail-once file too,
 /// and with `FAKE_GPG_TAG_LOG` set it appends the payload and the key it was
-/// given to that file.
+/// given to that file. With `FAKE_GPG_AFTER_VERIFY` naming a script, one
+/// verification call runs it and removes it, so a test can move a ref
+/// between the check of a signature and the step that follows.
 const FAKE_GPG: &str = r#"#!/bin/sh
 case " $* " in
   *" --show-keys "*)
@@ -87,6 +89,9 @@ case " $* " in
     ;;
   *" --verify "*)
     cat >/dev/null
+    if [ -n "$FAKE_GPG_AFTER_VERIFY" ] && [ -e "$FAKE_GPG_AFTER_VERIFY" ]; then
+      hook="$FAKE_GPG_AFTER_VERIFY"; sh "$hook"; rm -f "$hook"
+    fi
     key="${FAKE_GPG_KEY:-29DD2145CE7A818929459B2649F08103D3DA399E}"
     printf '[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG %s Owner Test <owner@example.com>\n[GNUPG:] VALIDSIG %s 2026-09-15 1789482678 0 4 0 1 10 00 %s\n' "$key" "$key" "$key"
     ;;
@@ -3077,4 +3082,57 @@ fn a_direct_tag_push_sends_that_one_tag_although_follow_tags_is_set() {
         ));
     assert!(tag_in(&release.remote, "v3.0.0").is_some());
     assert_eq!(remote_refs(&release), "refs/heads/main\nrefs/tags/v3.0.0");
+}
+
+/// Another session moves the tag's ref after the queue checked the
+/// signature and before it pushes. The push sends the object that was
+/// checked, whatever the ref names by then.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_ref_moved_after_the_check_does_not_change_what_is_pushed() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    // An unsigned annotated tag object on the same commit, with no ref.
+    run(git(fixture).args([
+        "tag",
+        "--annotate",
+        "--message",
+        "unchecked",
+        "scratch",
+        &release.base,
+    ]));
+    let unchecked = local_tag(fixture, "scratch").expect("scratch tag");
+    run(git(fixture).args(["update-ref", "-d", "refs/tags/scratch"]));
+    let git_dir = fixture.workspace.join(".git");
+    let hook = outside(
+        fixture,
+        "after-verify.sh",
+        &format!(
+            "git --git-dir '{}' update-ref refs/tags/v1.2.3 {unchecked}\n",
+            git_dir.display()
+        ),
+    );
+    let output = at_the_key(&release, "next")
+        .arg("--json")
+        .env("FAKE_GPG_AFTER_VERIFY", &hook)
+        .output()
+        .expect("next");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!hook.exists(), "the ref moved during the check");
+    assert_eq!(local_tag(fixture, "v1.2.3"), Some(unchecked.clone()));
+    let outcomes: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    let checked = outcomes[0]["object"].as_str().expect("object").to_string();
+    assert_ne!(checked, unchecked);
+    assert_eq!(tag_in(&release.remote, "v1.2.3"), Some(checked));
 }

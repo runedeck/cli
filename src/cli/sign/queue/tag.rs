@@ -141,9 +141,10 @@ pub(super) fn sign(
         Ok(object) => object,
         Err(reason) => return Ok(Attempt::Failed(reason)),
     };
-    if let Err(error) = repo.push_tag(REMOTE, name) {
+    // The verified object, by its id: the ref is the session's to move.
+    if let Err(error) = repo.push_tag(REMOTE, name, &object) {
         return Ok(Attempt::Failed(format!(
-            "tag {name} is signed at {} and not pushed: {error}. Push it with `git push {REMOTE} refs/tags/{name}`",
+            "tag {name} is signed at {} and not pushed: {error}. Push it with `git push {REMOTE} {object}:refs/tags/{name}`",
             short(&object)
         )));
     }

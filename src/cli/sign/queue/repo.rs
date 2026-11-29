@@ -416,16 +416,19 @@ impl Repo {
         Ok(self.git_stdout(&["cat-file", "-t", object])?.trim() == "tag")
     }
 
-    /// `git push <remote> refs/tags/<name>`, that one ref and nothing
-    /// else, never forced: a remote that already has the tag refuses it.
-    /// Transport settings are pinned and stdio is inherited so ssh can
-    /// prompt. Three push settings of the config are overridden, because
+    /// `git push <remote> <object>:refs/tags/<name>`, that one ref and
+    /// nothing else, never forced: a remote that already has the tag
+    /// refuses it. The push names the tag object the queue verified, by its
+    /// id, so a ref that another session moved after the check changes
+    /// nothing that is sent. Transport settings are pinned and stdio is
+    /// inherited so ssh can prompt. Three push settings of the config are
+    /// overridden, because
     /// the owner approved one tag and the repository's config is the
     /// session's. `push.followTags` would send every annotated tag the
     /// commit reaches. `push.gpgSign` would sign a push certificate with
     /// the gpg program the repository names. `push.recurseSubmodules`
     /// would push the commits of submodules.
-    pub(crate) fn push_tag(&self, remote: &str, name: &str) -> Result<(), Error> {
+    pub(crate) fn push_tag(&self, remote: &str, name: &str, object: &str) -> Result<(), Error> {
         let hooks = tempfile::tempdir().map_err(|error| {
             Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
         })?;
@@ -438,7 +441,7 @@ impl Repo {
                 "--recurse-submodules=no",
                 remote,
             ])
-            .arg(format!("refs/tags/{name}:refs/tags/{name}"))
+            .arg(format!("{object}:refs/tags/{name}"))
             .status()
             .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
         if status.success() {
