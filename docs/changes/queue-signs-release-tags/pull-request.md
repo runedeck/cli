@@ -13,10 +13,16 @@ The owner's key signs releases only, and pull requests no longer carry an open-s
 - Read an `open` or `merge` record from an older queue as `retired`, which lists as stale and prunes.
 - Delete `src/cli/sign/seal.rs`, `verify.rs`, and `queue/{open,gh,ledger}.rs`, add `queue/tag.rs`, and drop the Windows-only `getrandom` dependency.
 - Add `docs/changes/queue-signs-release-tags/` with REMOVED and ADDED deltas.
+- Sync the ceremony files to skeleton `2c8fb6c0` through `copier update`: no `owner-seal` workflow, no `scripts/verify-seal`, and no signature check on a direct push to `main`.
+- Merge main at 0.8.0. `## [Unreleased]` holds the entries of this change above the 0.8.0 section.
+
+The embedded skeleton under `templates/skeleton/` is not part of this change. It stays at `d7c9bdf7` and still writes the `owner-seal` workflow into a project that `rune init` creates. A separate change updates it.
 
 ## Testing
 
-- [x] `cargo test --locked --workspace --all-features`: 2980 passed, 0 failed, 1 ignored. `tests/sign_queue.rs` covers each removed form refusing and a tag request through queue, show, drop, prune, and a signing run with a fake gpg.
+All on the merged tree, in a mirror of the branch.
+
+- [x] `cargo test --locked --workspace --all-features`: 2980 passed, 0 failed, 1 ignored, in 56 test binaries. `tests/sign_queue.rs` (54 tests) covers each removed form refusing and a tag request through queue, show, drop, prune, and a signing run with a fake gpg.
 - [x] `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` and `cargo fmt --all --check` clean.
 - [x] `rune spec validate queue-signs-release-tags` and `rune docs check` pass.
 - [ ] A recorded proof: the real `rune` queues and signs a tag, and another model approves the record.

@@ -22,7 +22,8 @@
 
 ## 3. Rollout
 
-- [ ] 3.1 A copier sync from the skeleton removes the `owner-seal` workflow, `scripts/verify-seal`, and `scripts/verify-range-signatures`
+- [x] 3.1 A copier sync from the skeleton removes the `owner-seal` workflow, `scripts/verify-seal`, and `scripts/verify-range-signatures` from the root
+- [ ] 3.2 A separate change updates the embedded skeleton under `templates/skeleton/` and `EMBEDDED_SKELETON_COMMIT`, which still carry the seal checks
 
 ## 4. Record
 

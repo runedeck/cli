@@ -76,7 +76,7 @@ The owner's program and key come from `signing.backends.gpg.program` and `signin
 | `rune sign open`, `rune sign adopt`, kind `open`, the draft flip, the nonce | `src/cli/sign/queue/open.rs`, `src/cli/sign/seal.rs` | Only the open-seal used them. The hook wrapper used the hex helper of `seal.rs` and now formats its digest itself. |
 | `rune sign submit`, kind `merge`, the scorecard admission | `src/cli/sign/queue/ledger.rs`, `submit` and `merge_seal` in `src/cli/sign/queue/mod.rs` | Only the merge-seal used them. |
 | Every `gh pr` and `gh api` call | `src/cli/sign/queue/gh.rs` | Only the two seals and the seal verifier read a pull request. `gh auth status` stays in `repo.rs`. |
-| `rune sign --verify --seal`, `--pull-request`, `--keys-ref` | `src/cli/sign/verify.rs` | Only the `owner-seal` check called it. |
+| `rune sign --verify --seal`, `--pull-request`, `--keys-ref` | `src/cli/sign/verify.rs` | It checked the two seals. The `owner-seal` workflow ran `scripts/verify-seal`, and no workflow called this form. |
 | The seal commit of `rune sign` alone | `seal_branch` in `src/cli/sign/mod.rs` | `rune sign` alone now prints its help, through `arg_required_else_help`. |
 | The seal view, the empty seal commit, the bookmark moves | `view`, `seal_above`, `check_seal` in `ceremony.rs`. `empty_commit`, `move_bookmark`, `create_bookmark`, `fetch_pull_head`, `diff_stat`, `remote_url`, `file_at`, `range_subjects`, `open_for_reading` in `repo.rs` | Only the seal flows called them. |
 
@@ -89,4 +89,4 @@ The owner's program and key come from `signing.backends.gpg.program` and `signin
 - A push that fails after the key leaves a signed, verified tag in the repository and a failed request. The message names the push command. The checks before the key make this rare: the remote answered, it had no such tag, and the push could authenticate.
 - A release tag on a commit that only a local bookmark holds publishes that commit with the tag. The queue does not require the commit to be on the remote, as `rune sign --tag` does not. The owner sees the commit before the key.
 - The retry after a timeout reads gpg's own output from git's error text. git 2.54.0 prints it, and the tests ran on that version. A git that prints only `gpg failed to sign the data` gives the signer no way to tell a timeout from another failure, so it does not retry, and the request stays current.
-- The `owner-seal` workflow of this repository calls `rune sign --verify --seal` until the copier sync removes it. A rune built from this change refuses that call.
+- The embedded skeleton under `templates/skeleton/` still carries the `owner-seal` workflow and a ruleset that requires it. A project that `rune init` creates from this build gets a check that asks for an open-seal, and no `rune` can write one. A separate change updates the embedded copy.
