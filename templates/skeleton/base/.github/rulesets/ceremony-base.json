@@ -49,10 +49,6 @@
                         "integration_id": 15368
                     },
                     {
-                        "context": "owner-seal",
-                        "integration_id": 15368
-                    },
-                    {
                         "context": "review/correctness",
                         "integration_id": 15368
                     }

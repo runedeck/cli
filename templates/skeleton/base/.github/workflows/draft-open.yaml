@@ -1,15 +1,15 @@
 name: Draft Open
 
 # The app opens a draft pull request on the first push of a ceremony branch
-# that passes the deterministic checks (docs/specs/review-ceremony, Draft by
-# the App, Ready by the Owner). The Quality workflow runs on the pushed head,
+# that passes the deterministic checks (docs/specs/sealed-review-ceremony,
+# Draft by the App, Ready After Review). The Quality workflow runs on the pushed head,
 # and this workflow re-enters when it completes, so one push builds once. The
 # draft carries the session's ceremony body from
 # docs/changes/<id>/pull-request.md when the branch has one, else a
 # placeholder body that passes schemas/PULL_REQUEST.mdschema
 # (tests/draft-open-body proves the placeholder). A branch that ever had a
 # pull request gets no second draft. Nothing here flips a draft to ready:
-# that is the owner's `rune sign open`. The runewright token is minted for
+# the session agent or the owner does that after a clean verdict. The runewright token is minted for
 # the create call alone, so the pull request opens under the app identity.
 #
 # workflow_run fires from the default branch with a write-capable token, so
@@ -98,7 +98,7 @@ jobs:
                       echo "body from docs/changes/$change_id/pull-request.md"
                   else
                       cat > "$body" <<EOF
-                  Draft for \`$BRANCH\`: the session agent fills this body before \`rune sign open\`.
+                  Draft for \`$BRANCH\`: the session agent fills this body before it marks the pull request ready.
 
                   ## Plan
 

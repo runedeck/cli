@@ -20,7 +20,7 @@ const EMBEDDED_SKELETON_SOURCE: &str = "https://github.com/runedeck/skeleton.git
 const EMBEDDED_SKELETON_RELEASE: Option<&str> = None;
 /// The skeleton commit the embedded copy equals. `answers.yaml` records it
 /// when no release is set, so `copier update` starts from the truth.
-const EMBEDDED_SKELETON_COMMIT: &str = "d7c9bdf752b6d8790f54687d770f60e6afa72caa";
+const EMBEDDED_SKELETON_COMMIT: &str = "51a2798e38ce09036cf10f1dc28d0e6537d5e41e";
 
 /// The reference a project scaffolded from the embedded copy records.
 fn embedded_skeleton_reference() -> &'static str {

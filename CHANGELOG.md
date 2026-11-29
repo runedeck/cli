@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Changed
 
 - Sync the ceremony files to skeleton `2c8fb6c0` through `copier update`: no `owner-seal` check, no signature check on a direct push to `main`, and the newer template files.
+- Embed the skeleton at `51a2798e` in `rune init`. A new project gets no `owner-seal` workflow and no seal scripts.
 - **Breaking:** Print the help for `rune sign` alone. It wrote a signed seal commit and pushed it.
 
 ### Removed

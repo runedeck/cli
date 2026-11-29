@@ -1,7 +1,7 @@
 version: 1
 base:
     source: https://github.com/runedeck/skeleton.git
-    release: d7c9bdf752b6d8790f54687d770f60e6afa72caa
+    release: 51a2798e38ce09036cf10f1dc28d0e6537d5e41e
 overlay:
     owner: runedeck/cli
     name: model-identity-policy
