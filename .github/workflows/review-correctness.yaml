@@ -16,6 +16,9 @@ name: Review Correctness
 # so a pull request cannot rewrite the reviewer, the mirror, or the secret
 # wiring that judges its own head. The body checks out the judged head
 # explicitly and strips its instruction surfaces before the model reads it.
+# merge_group, because the merge queue builds its own commit and the
+# rulesets require this context there too. A queued merge runs no round:
+# it reports what the mirror last decided on the queued pull request's head.
 on:
     pull_request_target:
         types:
@@ -30,6 +33,9 @@ on:
     pull_request_review_comment:
         types:
             - created
+    merge_group:
+        types:
+            - checks_requested
 
 permissions:
     contents: read
@@ -40,7 +46,7 @@ permissions:
     checks: read
 
 concurrency:
-    group: review-correctness-${{ github.event.pull_request.number }}
+    group: review-correctness-${{ github.event.pull_request.number || github.event.merge_group.head_ref }}
     cancel-in-progress: ${{ github.event.action == 'synchronize' || (contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) && contains(fromJSON('["review", "review:macroscope", "review:runeseer"]'), github.event.label.name)) }}
 
 jobs:
@@ -78,7 +84,57 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 2
         steps:
-            - env:
+            # The queue admits a pull request only after this check passed on
+            # its head, and the queue commit needs the same context. The step
+            # walks the mirror's results on the head, newest first. Each must
+            # be green until it reaches one from a pull_request_target run,
+            # the copy on the base branch that the pull request cannot edit.
+            # That one must be green too.
+            - name: Queued merge
+              if: github.event_name == 'merge_group'
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  REPO: ${{ github.repository }}
+                  QUEUE_REF: ${{ github.event.merge_group.head_ref }}
+                  WORKFLOW_PATH: .github/workflows/review-correctness.yaml
+              run: |
+                  set -o pipefail
+                  number=$(printf '%s\n' "$QUEUE_REF" | sed -nE 's#^refs/heads/gh-readonly-queue/[^/]+/pr-([0-9]+)-.*$#\1#p')
+                  [ -n "$number" ] || { echo "cannot read the pull request number from $QUEUE_REF"; exit 1; }
+                  head=$(gh api "repos/$REPO/pulls/$number" --jq '.head.sha') \
+                      || { echo "could not read pull request #$number; rerun the check"; exit 1; }
+                  results=$(gh api --paginate "repos/$REPO/commits/$head/check-runs?check_name=review%2Fcorrectness&filter=all&per_page=100" \
+                      --jq '[.check_runs[] | {started_at, status, conclusion, details_url}]' \
+                      | jq -s -r 'add // [] | sort_by(.started_at) | reverse | .[] | "\(.status)|\(.conclusion // "none")|\(.details_url // "")"') \
+                      || { echo "could not read the review/correctness results on $head; rerun the check"; exit 1; }
+                  for result in $results; do
+                      status=${result%%|*}
+                      rest=${result#*|}
+                      conclusion=${rest%%|*}
+                      url=${rest#*|}
+                      run_id=$(printf '%s\n' "$url" | sed -nE 's#^https://[^/]+/[^/]+/[^/]+/actions/runs/([0-9]+)/job/[0-9]+$#\1#p')
+                      [ -n "$run_id" ] || continue
+                      run=$(gh api "repos/$REPO/actions/runs/$run_id") \
+                          || { echo "could not read run $run_id; rerun the check"; exit 1; }
+                      jq -e --arg path "$WORKFLOW_PATH" --argjson pr "$number" '
+                          (.path | split("@") | first) == $path
+                          and ([.pull_requests[]?.number] | index($pr) != null)' <<<"$run" >/dev/null || continue
+                      event=$(jq -r '.event' <<<"$run")
+                      if [ "$status" != "completed" ] || [ "$conclusion" != "success" ]; then
+                          echo "pull request #$number: review/correctness on $head is $status/$conclusion ($url)"
+                          exit 1
+                      fi
+                      if [ "$event" = "pull_request_target" ]; then
+                          echo "pull request #$number: review/correctness passed on $head ($url)"
+                          exit 0
+                      fi
+                  done
+                  echo "pull request #$number: no review/correctness result from the base branch on $head"
+                  exit 1
+
+            - name: Pull request
+              if: github.event_name != 'merge_group'
+              env:
                   GH_TOKEN: ${{ github.token }}
                   REPO: ${{ github.repository }}
                   PR: ${{ github.event.pull_request.number }}
