@@ -14,12 +14,13 @@ rules:
             - review-correctness.yaml
             - review-cursor.yaml
             - review-pragent.yaml
-            # The seal check reads KEYS and the verifier from the default
-            # branch and fetches the head as objects only.
-            - owner-seal.yaml
             # workflow_run is the only trigger that sees a merge on main; the
             # job checks out the completed run's head, never a PR head.
             - spec-drift.yaml
+            # workflow_run of the Quality push run is how the draft opens
+            # without a second build. The job reads one markdown file from
+            # the proven head with credentials off; nothing from it runs.
+            - draft-open.yaml
     unpinned-uses:
         # runedeck/* first-party references are exempt from SHA pinning by
         # the action-pinning check in quality.yaml; zizmor cannot express

@@ -8,10 +8,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# The branches a direct push must sign every added commit for. A commit that
-# reached them through a pull request is outside the pushed range.
-PROTECTED = ("main", "master", "trunk")
-
 
 def run(*arguments, cwd=None, capture=True, content=None):
     result = subprocess.run(
@@ -76,49 +72,6 @@ def strip_harness_git_config():
             del os.environ[name]
 
 
-def require_owner_signatures(snapshot, bookmark, head, old):
-    """A direct push to a protected branch signs every commit it adds.
-
-    The verifier and KEYS come from the trusted default branch in the
-    snapshot, never from the pushed head, so a push cannot carry the rule
-    that judges it.
-    """
-    if bookmark not in PROTECTED:
-        return
-    trusted = "refs/remotes/origin/main"
-    tools = snapshot / ".owner-signatures"
-    tools.mkdir()
-
-    def staged(path):
-        # Until the verifier reaches the default branch, the push that
-        # carries it is judged by its own copy: there is no trusted rule yet,
-        # and the copy still demands the owner's signature on that push.
-        probe = subprocess.run(
-            ["git", "show", f"{trusted}:{path}"], cwd=snapshot, text=True, capture_output=True, check=False,
-        )
-        if probe.returncode == 0:
-            return probe.stdout.strip()
-        print(f"owner signatures: {trusted} carries no {path}; using the pushed head's copy")
-        return run("git", "show", f"{head}:{path}", cwd=snapshot)
-
-    for name in ("verify-range-signatures", "trusted-keys"):
-        script = tools / name
-        script.write_text(staged(f"scripts/{name}") + "\n")
-        script.chmod(0o755)
-    keys = tools / "KEYS"
-    keys.write_text(staged("KEYS") + "\n")
-    try:
-        run(
-            "bash", str(tools / "verify-range-signatures"),
-            "--head", head, "--keys", str(keys), "--from", old or "",
-            cwd=snapshot, capture=False,
-        )
-    finally:
-        for path in tools.iterdir():
-            path.unlink()
-        tools.rmdir()
-
-
 def main(arguments):
     strip_harness_git_config()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -150,6 +103,22 @@ def main(arguments):
     if old == head:
         print(f"{bookmark} already matches {options.remote}.", flush=True)
         return
+    # jj git push moves a bookmark sideways when the lease holds (its
+    # --force-with-lease semantics), so two heads built on the same base can
+    # replace each other on the remote and the first landing is lost. A push
+    # here must be a fast-forward: the last fetched target is an ancestor of
+    # the head, or the head is rebased first.
+    if old:
+        ancestry = subprocess.run(
+            ["git", f"--git-dir={git_directory}", "merge-base", "--is-ancestor", old, head],
+            check=False,
+        )
+        if ancestry.returncode != 0:
+            raise ValueError(
+                f"{bookmark}@{options.remote} ({old[:12]}) is not an ancestor of "
+                f"{head[:12]}. Rebase onto it before pushing; a sideways move "
+                "would drop what landed there."
+            )
 
     remote_url = run(
         "git", f"--git-dir={git_directory}", "remote", "get-url", options.remote
@@ -197,7 +166,6 @@ def main(arguments):
                 "Validation changed the checkout. Apply those fixes before pushing.\n"
                 + changes
             )
-        require_owner_signatures(snapshot, bookmark, head, old)
 
     if (
         target(workspace, bookmark) != head
