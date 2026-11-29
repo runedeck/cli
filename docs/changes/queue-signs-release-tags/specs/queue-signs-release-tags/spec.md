@@ -33,6 +33,15 @@ Before the owner's key is used for a tag request, the signer MUST confirm that t
 - **WHEN** the remote holds a tag of the requested name and the repository does not
 - **THEN** the signer names the remote tag, writes no tag, and does not use the key
 
+### Requirement: The signer reaches the remote with the owner's settings alone
+
+A session controls the repository's configuration. When the signer lists, fetches from, or pushes to the remote, it MUST read no transport setting from that configuration: no program for either side of the connection, no rewrite of the address, and no proxy. It MUST take the remote's address from the configuration as data, show that address to the owner before the key, and push to the same address.
+
+#### Scenario: Repository names a transport program and rewrites the address
+
+- **WHEN** the repository's configuration names a program for the connection and rewrites the remote's address to another repository
+- **THEN** the program never runs, the view names the recorded address, and the tag reaches that address alone
+
 ### Requirement: The owner signs a queued tag at the key
 
 For a tag request the signer MUST show the tag, the commit with its author and subject, the remote, and the receipt, and MUST read one acknowledgment. Then it MUST create an annotated tag on the recorded commit, signed with the owner's key. The signing program and the key MUST come from the owner's user-scope configuration. The signer MUST NOT run a signing program or a hook that the repository configures. The retry rule of a head request applies.
@@ -61,6 +70,11 @@ After signing, the signer MUST confirm that the tag is an annotated tag on the r
 
 - **WHEN** the signature on the new tag does not match a key in the trusted-key file
 - **THEN** the signer removes the tag, pushes nothing, records the request as failed, and exits nonzero
+
+#### Scenario: Tag name moved after the check
+
+- **WHEN** another session points the tag name at another object after the signer verified the signature
+- **THEN** the remote receives the object that the signer verified
 
 ### Requirement: A tag request goes stale when its tag exists or its commit is gone
 

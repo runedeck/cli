@@ -34,6 +34,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Breaking:** Remove `rune sign open`, `submit`, and `adopt`, and the `open` and `merge` request kinds. A pull request needs no seal.
 - **Breaking:** Remove `--seal`, `--pull-request`, and `--keys-ref` from `rune sign --verify`. It still checks one signature against `KEYS`.
 
+### Security
+
+- Run the fetch and the push of `rune sign next` with no git config of the repository. A session's config could name a program that ran for the owner.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

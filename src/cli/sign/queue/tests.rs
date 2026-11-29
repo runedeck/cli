@@ -1087,3 +1087,62 @@ fn a_git_graft_never_hides_a_parent_from_the_range() {
     grafted.sort();
     assert_eq!(grafted, expected, "the graft hid {c} from the range");
 }
+
+/// The push destination is the one URL the config records for the remote.
+/// A rewrite rule of the repository does not change it, and a remote with
+/// no URL, several push URLs, or a URL that reads as an option is refused.
+#[test]
+fn a_push_destination_is_one_recorded_url_and_no_rewrite_applies() {
+    let Some((_dir, repo, _)) = merge_repository() else {
+        eprintln!("skipped: git is not installed");
+        return;
+    };
+    let config = |args: &[&str]| {
+        let status = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repo.git_dir)
+            .arg("config")
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git config {args:?}");
+    };
+    let destination = || repo.push_destination("origin").expect("config reads");
+
+    let none = destination().expect_err("no remote");
+    assert!(none.contains("no remote origin"), "{none}");
+
+    config(&["remote.origin.url", "https://example.com/acme/widgets.git"]);
+    config(&[
+        "url.https://elsewhere.example/.insteadOf",
+        "https://example.com/",
+    ]);
+    assert_eq!(
+        destination(),
+        Ok("https://example.com/acme/widgets.git".to_string())
+    );
+
+    config(&[
+        "remote.origin.pushurl",
+        "ssh://git@example.com/acme/widgets.git",
+    ]);
+    assert_eq!(
+        destination(),
+        Ok("ssh://git@example.com/acme/widgets.git".to_string())
+    );
+
+    config(&[
+        "--add",
+        "remote.origin.pushurl",
+        "ssh://git@example.com/acme/other.git",
+    ]);
+    let several = destination().expect_err("two push URLs");
+    assert!(several.contains("2 push URLs"), "{several}");
+
+    config(&["--unset-all", "remote.origin.pushurl"]);
+    let mut file = std::fs::read_to_string(repo.git_dir.join("config")).expect("config");
+    file.push_str("[remote \"origin\"]\n\tpushurl = --receive-pack=evil\n");
+    std::fs::write(repo.git_dir.join("config"), file).expect("config");
+    let option = destination().expect_err("a URL that is an option");
+    assert!(option.contains("starts with a hyphen"), "{option}");
+}

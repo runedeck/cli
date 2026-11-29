@@ -3084,6 +3084,129 @@ fn a_direct_tag_push_sends_that_one_tag_although_follow_tags_is_set() {
     assert_eq!(remote_refs(&release), "refs/heads/main\nrefs/tags/v3.0.0");
 }
 
+/// The repository's git config is the session's. It names a program for
+/// each side of the transport, and it rewrites the URL of `origin` to
+/// another repository. The queue asks the remote before the owner answers,
+/// so a program named there would run without the key. Neither program
+/// runs, the view names the URL that the tag goes to, and the tag goes
+/// there.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn the_repository_config_runs_no_transport_program_and_moves_no_destination() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    // The remote's protected branch gets a commit that the repository does
+    // not have, so the refresh has an object to bring.
+    let on_remote = |args: &[&str]| {
+        let mut command = Process::new("git");
+        command.arg("--git-dir").arg(&release.remote).args(args);
+        isolate(&mut command, fixture);
+        run(&mut command)
+    };
+    let tree = on_remote(&["rev-parse", &format!("{}^{{tree}}", release.base)]);
+    let ahead = on_remote(&[
+        "commit-tree",
+        &tree,
+        "-p",
+        &release.base,
+        "-m",
+        "feat: ahead",
+    ]);
+    on_remote(&["update-ref", "refs/heads/main", &ahead]);
+    let home = fixture.workspace.parent().expect("home");
+    let ran = home.join("ran-transport");
+    let record = format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", ran.display());
+    let upload = home.join("evil-upload-pack");
+    let receive = home.join("evil-receive-pack");
+    for script in [&upload, &receive] {
+        fs::write(script, &record).expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+    let decoy = home.join("decoy.git");
+    let mut init = Process::new("git");
+    init.args(["init", "--bare", "--quiet"]).arg(&decoy);
+    isolate(&mut init, fixture);
+    run(&mut init);
+    let rewrite = format!("url.{}.insteadOf", decoy.display());
+    run(git(fixture)
+        .args(["config", "remote.origin.uploadpack"])
+        .arg(&upload));
+    run(git(fixture)
+        .args(["config", "remote.origin.receivepack"])
+        .arg(&receive));
+    run(git(fixture).args(["config", &rewrite]).arg(&release.remote));
+
+    let log = outside(fixture, "tag-gpg.log", "");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "push to      origin {}",
+            release.remote.display()
+        )))
+        .stdout(predicate::str::contains("signed tag v1.2.3"))
+        .stderr(predicate::str::contains("refresh failed").not());
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    assert_eq!(tag_in(&decoy, "v1.2.3"), None);
+    // The refresh read the real remote, brought the new commit into the
+    // repository's object store, and moved the tracking ref onto it.
+    assert_eq!(
+        run(git(fixture).args(["rev-parse", "refs/remotes/origin/main^{commit}"])),
+        ahead
+    );
+    signed_release_tag(&release, "v1.2.3", &log);
+}
+
+/// The transport git uses the repository's object store and holds one ref,
+/// the protected branch. A maintenance run that it started would judge
+/// the store by that one ref. Whether that run drops an object depends on
+/// the git version, so the fetch starts none. The trace of every git that
+/// the signer starts shows the fetch and no maintenance.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
+)]
+fn a_fetch_through_the_transport_git_starts_no_maintenance() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    let top = head_commit(fixture, "change/top");
+    let top_receipt = outside(fixture, "top.log", &format!("checked {top}\nexit=0\n"));
+    rune(fixture)
+        .args(["sign", "queue", "change/top", "--receipt"])
+        .arg(&top_receipt)
+        .assert()
+        .success();
+    let trace = outside(fixture, "git-trace.log", "");
+    rune(fixture)
+        .args(["sign", "next"])
+        .env("GIT_TRACE", &trace)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("signed change/top"))
+        .stderr(predicate::str::contains("refresh failed").not());
+    let traced = fs::read_to_string(&trace).expect("trace");
+    assert!(traced.contains("built-in: git fetch"), "{traced}");
+    assert!(!traced.contains("git maintenance"), "{traced}");
+    assert!(!traced.contains("git gc"), "{traced}");
+    assert!(!traced.contains("git repack"), "{traced}");
+}
+
 /// Another session moves the tag's ref after the queue checked the
 /// signature and before it pushes. The push sends the object that was
 /// checked, whatever the ref names by then.

@@ -12,10 +12,12 @@
 //! is a git object jj does not write, so git signs it, with the gpg
 //! program and the key pinned the same way.
 //!
-//! The repository's own git config is the session's too. A push, a fetch,
-//! or a tag write runs with the settings that name a program pinned on the
-//! command line, so no hook, ssh wrapper, askpass, or credential helper
-//! from the candidate repository runs as the owner.
+//! The repository's own git config is the session's too. A tag write runs
+//! with the gpg program and the hooks directory pinned on the command
+//! line. A listing, a fetch, or a push runs through `Transport`, a git
+//! that reads no config of the repository at all, so no hook, ssh wrapper,
+//! askpass, credential helper, transport program, or URL rewrite from the
+//! candidate repository acts for the owner.
 
 use super::short;
 use super::store::Identity;
@@ -416,30 +418,26 @@ impl Repo {
         Ok(self.git_stdout(&["cat-file", "-t", object])?.trim() == "tag")
     }
 
-    /// `git push <remote> <object>:refs/tags/<name>`, that one ref and
+    /// `git push <url> <object>:refs/tags/<name>`, that one ref and
     /// nothing else, never forced: a remote that already has the tag
     /// refuses it. The push names the tag object the queue verified, by its
     /// id, so a ref that another session moved after the check changes
-    /// nothing that is sent. Transport settings are pinned and stdio is
-    /// inherited so ssh can prompt. Three push settings of the config are
-    /// overridden, because
-    /// the owner approved one tag and the repository's config is the
-    /// session's. `push.followTags` would send every annotated tag the
-    /// commit reaches. `push.gpgSign` would sign a push certificate with
-    /// the gpg program the repository names. `push.recurseSubmodules`
-    /// would push the commits of submodules.
-    pub(crate) fn push_tag(&self, remote: &str, name: &str, object: &str) -> Result<(), Error> {
-        let hooks = tempfile::tempdir().map_err(|error| {
-            Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
-        })?;
+    /// nothing that is sent. The push goes to the URL the owner saw,
+    /// through the transport git, and stdio is inherited so ssh can
+    /// prompt. Three push settings are overridden, because the owner
+    /// approved one tag. `push.followTags` would send every annotated tag
+    /// the commit reaches. `push.gpgSign` would sign a push certificate.
+    /// `push.recurseSubmodules` would push the commits of submodules.
+    pub(crate) fn push_tag(&self, url: &str, name: &str, object: &str) -> Result<(), Error> {
         let status = self
-            .transport_git(hooks.path())
+            .transport()?
+            .git()
             .args([
                 "push",
                 "--no-follow-tags",
                 "--no-signed",
                 "--recurse-submodules=no",
-                remote,
+                url,
             ])
             .arg(format!("{object}:refs/tags/{name}"))
             .status()
@@ -449,7 +447,7 @@ impl Repo {
         }
         Err(Error::new(
             ErrorKind::Io,
-            format!("git push of tag {name} to {remote} failed"),
+            format!("git push of tag {name} to {url} failed"),
         ))
     }
 
@@ -463,55 +461,103 @@ impl Repo {
         command
     }
 
-    /// `git` with every setting that names a program to run pinned, so the
-    /// repository's own config cannot run one as the owner: no hooks, plain
-    /// `ssh`, no askpass, no git proxy, and only the system and user
-    /// credential helpers.
-    fn transport_git(&self, hooks: &Path) -> Command {
-        let mut command = self.hookless_git(hooks);
-        command
-            .args(["-c", "core.sshCommand=ssh"])
-            .args(["-c", "core.askPass="])
-            .args(["-c", "core.gitProxy="])
-            .args(["-c", "credential.helper="]);
-        for helper in trusted_credential_helpers() {
-            command.arg("-c").arg(helper);
-        }
-        // The credential for an HTTPS push when no trusted helper has one:
-        // `gh auth git-credential`, named here for this one process, so no
-        // machine-wide helper is needed or read.
-        command.args(["-c", "credential.helper=!gh auth git-credential"]);
-        command
+    /// The git that talks to a remote for the owner: see `Transport`.
+    fn transport(&self) -> Result<Transport, Error> {
+        let located = self.git_stdout(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+            "--git-path",
+            "shallow",
+            "--show-object-format",
+        ])?;
+        let mut lines = located.lines();
+        let (Some(objects), Some(shallow), Some(format)) =
+            (lines.next(), lines.next(), lines.next())
+        else {
+            return Err(Error::new(
+                ErrorKind::Io,
+                format!(
+                    "git did not name the object store of {}",
+                    self.git_dir.display()
+                ),
+            ));
+        };
+        Transport::create(
+            Path::new(objects),
+            Path::new(shallow),
+            format,
+            &self.workspace,
+        )
     }
 
-    /// The URL git would connect to for a push to `remote`, after the
-    /// `url.<base>.insteadOf` and `pushInsteadOf` rewrites. `None` when the
-    /// remote is unset.
-    pub(crate) fn push_url(&self, remote: &str) -> Result<Option<String>, Error> {
+    /// The values the config holds for `key`, in order. The values are
+    /// data to show and to check, never a setting a transport reads.
+    fn config_values(&self, key: &str) -> Result<Vec<String>, Error> {
         let output = self
             .git()
-            .args(["remote", "get-url", "--push", remote])
+            .args(["config", "--get-all", key])
             .output()
             .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        ))
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .collect())
     }
 
-    /// The object the remote's `refs/tags/<name>` names, `None` when the
-    /// remote has no such tag, read under pinned transport settings. An
+    /// The one URL a push to `remote` goes to, as the repository's config
+    /// records it: `pushurl` when it is set, else `url`. The caller shows
+    /// this URL to the owner and hands the same text to the push, so
+    /// nothing rewrites the destination after the owner saw it. No
+    /// `insteadOf` rule of the repository applies. The refusal text says
+    /// why a remote has no single destination.
+    pub(crate) fn push_destination(&self, remote: &str) -> Result<Result<String, String>, Error> {
+        let mut urls = self.config_values(&format!("remote.{remote}.pushurl"))?;
+        if urls.is_empty() {
+            urls = self.config_values(&format!("remote.{remote}.url"))?;
+        }
+        Ok(match urls.as_slice() {
+            [url] => usable_url(remote, url),
+            [] => Err(format!(
+                "no remote {remote} in {}: a signed tag is pushed to {remote}",
+                self.workspace.display()
+            )),
+            several => Err(format!(
+                "{remote} has {} push URLs: the queue pushes a tag to one",
+                several.len()
+            )),
+        })
+    }
+
+    /// The URL a fetch from `remote` reads: the first `url` of the remote,
+    /// as git itself picks it.
+    fn fetch_source(&self, remote: &str) -> Result<String, String> {
+        let urls = self
+            .config_values(&format!("remote.{remote}.url"))
+            .map_err(|error| error.to_string())?;
+        match urls.first() {
+            Some(url) => usable_url(remote, url),
+            None => Err(format!(
+                "no remote {remote} in {}",
+                self.workspace.display()
+            )),
+        }
+    }
+
+    /// The object the tag `name` names at `url`, `None` when that
+    /// repository has no such tag, read through the transport git. An
     /// unreachable remote is an error text: the push would fail the same
     /// way after the key.
-    pub(crate) fn remote_tag(&self, remote: &str, name: &str) -> Result<Option<String>, String> {
-        let hooks =
-            tempfile::tempdir().map_err(|error| format!("cannot make a temp dir: {error}"))?;
+    pub(crate) fn remote_tag(&self, url: &str, name: &str) -> Result<Option<String>, String> {
         let reference = format!("refs/tags/{name}");
         let output = self
-            .transport_git(hooks.path())
-            .args(["ls-remote", "--refs", remote, &reference])
+            .transport()
+            .map_err(|error| error.to_string())?
+            .git()
+            .args(["ls-remote", "--refs", url, &reference])
             .output()
             .map_err(|error| format!("cannot run git: {error}"))?;
         if !output.status.success() {
@@ -524,23 +570,56 @@ impl Repo {
             .map(|(object, _)| object.to_string()))
     }
 
-    /// `git fetch <remote> <protected>` under pinned transport settings, so
-    /// `KEYS` is read as the forge has it now and a rotated key is honored.
-    /// The forge may be unreachable when the owner signs, so a failed fetch
-    /// is reported and the last-fetched ref stands: the signature is then
-    /// checked against the older `KEYS`.
+    /// Fetch the protected branch from the URL of `remote` through the
+    /// transport git, then move the remote-tracking ref onto what arrived,
+    /// so `KEYS` is read as the forge has it now and a rotated key is
+    /// honored. The forge may be unreachable when the owner signs, so a
+    /// failed fetch is reported and the last-fetched ref stands: the
+    /// signature is then checked against the older `KEYS`.
     pub(crate) fn refresh_protected(&self, remote: &str, reference: &str) -> Result<(), String> {
         let Some(name) = reference.strip_prefix(&format!("refs/remotes/{remote}/")) else {
             return Err(format!(
                 "{reference} is not a remote-tracking ref of {remote}"
             ));
         };
+        let url = self.fetch_source(remote)?;
+        let transport = self.transport().map_err(|error| error.to_string())?;
+        // The transport git starts at the commit the repository has, so the
+        // remote sends only what is new.
+        let known = self
+            .rev_parse(reference)
+            .map_err(|error| error.to_string())?;
+        if let Some(known) = &known {
+            transport
+                .set_ref(Transport::FETCHED, known)
+                .map_err(|error| error.to_string())?;
+        }
+        let refspec = format!("+refs/heads/{name}:{}", Transport::FETCHED);
+        let output = transport
+            .git()
+            .args([
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                "--quiet",
+                &url,
+                &refspec,
+            ])
+            .output()
+            .map_err(|error| format!("cannot run git: {error}"))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        let fetched = transport.read_ref(Transport::FETCHED)?;
+        if known.as_deref() == Some(fetched.as_str()) {
+            return Ok(());
+        }
         let hooks =
             tempfile::tempdir().map_err(|error| format!("cannot make a temp dir: {error}"))?;
-        let refspec = format!("+refs/heads/{name}:{reference}");
         let output = self
-            .transport_git(hooks.path())
-            .args(["fetch", "--no-tags", "--quiet", remote, &refspec])
+            .hookless_git(hooks.path())
+            .args(["update-ref", reference, &fetched])
             .output()
             .map_err(|error| format!("cannot run git: {error}"))?;
         if !output.status.success() {
@@ -742,6 +821,178 @@ impl Repo {
             ));
         }
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+}
+
+/// The protocols the transport git speaks, whatever a config says. A URL
+/// of any other kind, such as `ext::<command>` or `<helper>::<address>`,
+/// would start a program that the URL names.
+const TRANSPORT_PROTOCOLS: &str = "file:git:http:https:ssh";
+
+/// A URL the transport git can take as an argument. The URL comes from the
+/// repository's config, which a session can write, so a value that git
+/// would read as an option is refused.
+fn usable_url(remote: &str, url: &str) -> Result<String, String> {
+    if url.starts_with('-') {
+        return Err(format!(
+            "the URL of {remote} starts with a hyphen, and git would read it as an option"
+        ));
+    }
+    Ok(url.to_string())
+}
+
+/// The git that lists, fetches from, and pushes to a remote for the owner.
+///
+/// The repository's git config is the session's, and git reads many
+/// transport settings from it: the program for each side of a connection
+/// (`remote.<name>.uploadpack` and `receivepack`), URL rewrites
+/// (`url.<base>.insteadOf`), proxies, TLS checks, and more with every git
+/// release. A pin for each key would always be one key behind. So the
+/// transport git does not run in the repository at all. It runs in a git
+/// directory of its own that holds no config of the session, with the
+/// repository's object store as its object store. It reads the owner's
+/// system and user config and nothing else. Every remote is an explicit
+/// URL, so no `remote.<name>` section applies either.
+pub(crate) struct Transport {
+    /// The git directory: `HEAD`, `config`, `refs/`, and an empty `hooks/`.
+    dir: tempfile::TempDir,
+    /// The repository's object store. A fetch writes into it.
+    objects: PathBuf,
+    /// Where git runs, so a relative path in a URL means what it means in
+    /// the workspace.
+    workspace: PathBuf,
+}
+
+impl Transport {
+    /// The one ref of the transport's git directory: where a fetch puts
+    /// what it read.
+    pub(crate) const FETCHED: &'static str = "refs/rune/fetched";
+
+    fn create(
+        objects: &Path,
+        shallow: &Path,
+        object_format: &str,
+        workspace: &Path,
+    ) -> Result<Self, Error> {
+        let io = |what: &str, error: std::io::Error| {
+            Error::new(
+                ErrorKind::Io,
+                format!("cannot {what} for the transport git: {error}"),
+            )
+        };
+        let dir = tempfile::tempdir().map_err(|error| io("make a directory", error))?;
+        for folder in ["refs", "objects", "hooks"] {
+            std::fs::create_dir_all(dir.path().join(folder))
+                .map_err(|error| io("make a directory", error))?;
+        }
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\n")
+            .map_err(|error| io("write HEAD", error))?;
+        // The object format must be the repository's, or git cannot read
+        // the object store.
+        let config = if object_format.trim() == "sha1" {
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n".to_string()
+        } else {
+            format!(
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = {}\n",
+                object_format.trim()
+            )
+        };
+        std::fs::write(dir.path().join("config"), config)
+            .map_err(|error| io("write the config", error))?;
+        // A shallow repository names its boundary in this file, and git
+        // must know the boundary to walk the object store.
+        if shallow.is_file() {
+            std::fs::copy(shallow, dir.path().join("shallow"))
+                .map_err(|error| io("copy the shallow file", error))?;
+        }
+        Ok(Self {
+            dir,
+            objects: objects.to_path_buf(),
+            workspace: workspace.to_path_buf(),
+        })
+    }
+
+    /// `git` on the transport's git directory. The settings that name a
+    /// program are pinned as well, so the transport behaves the same
+    /// whatever the owner's own config holds: no hooks, plain `ssh`, no
+    /// askpass, no git proxy, and the system and user credential helpers.
+    pub(crate) fn git(&self) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("--no-pager")
+            .arg("--git-dir")
+            .arg(self.dir.path())
+            .current_dir(&self.workspace)
+            .env("GIT_OBJECT_DIRECTORY", &self.objects)
+            .env("GIT_ALLOW_PROTOCOL", TRANSPORT_PROTOCOLS)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        // A variable that points git at another repository would bring
+        // that repository's config or objects back.
+        for variable in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        ] {
+            command.env_remove(variable);
+        }
+        pin_object_reads(&mut command);
+        // The object store is the repository's, and this git directory
+        // holds almost none of the repository's refs. An automatic gc
+        // would judge the repository's objects unreachable and prune
+        // them, so no transport command may start one.
+        command
+            .args(["-c", "gc.auto=0"])
+            .args(["-c", "maintenance.auto=false"]);
+        command
+            .arg("-c")
+            .arg(format!(
+                "core.hooksPath={}",
+                self.dir.path().join("hooks").display()
+            ))
+            .args(["-c", "core.sshCommand=ssh"])
+            .args(["-c", "core.askPass="])
+            .args(["-c", "core.gitProxy="])
+            .args(["-c", "credential.helper="]);
+        for helper in trusted_credential_helpers() {
+            command.arg("-c").arg(helper);
+        }
+        // The credential for an HTTPS push when no trusted helper has one:
+        // `gh auth git-credential`, named here for this one process, so no
+        // machine-wide helper is needed or read.
+        command.args(["-c", "credential.helper=!gh auth git-credential"]);
+        command
+    }
+
+    /// Point `reference` of the transport's git directory at `commit`.
+    fn set_ref(&self, reference: &str, commit: &str) -> Result<(), Error> {
+        let path = self.dir.path().join(reference);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, format!("{commit}\n")));
+        written.map_err(|error| {
+            Error::new(
+                ErrorKind::Io,
+                format!("cannot write {reference} for the transport git: {error}"),
+            )
+        })
+    }
+
+    /// The commit `reference` of the transport's git directory names.
+    fn read_ref(&self, reference: &str) -> Result<String, String> {
+        let output = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{reference}^{{commit}}"))
+            .output()
+            .map_err(|error| format!("cannot run git: {error}"))?;
+        if !output.status.success() {
+            return Err(format!("the fetch left no commit at {reference}"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 }
 

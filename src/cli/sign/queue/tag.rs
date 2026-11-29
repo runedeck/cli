@@ -120,10 +120,16 @@ pub(super) fn sign(
             short(commit)
         )));
     };
-    if let Err(reason) = remote_takes(repo, name)? {
+    // The URL is read once. The owner sees it, and the push takes the same
+    // text, so a config that changes while the owner reads moves nothing.
+    let url = match repo.push_destination(REMOTE)? {
+        Ok(url) => url,
+        Err(reason) => return Ok(Attempt::NotSigned(reason)),
+    };
+    if let Err(reason) = remote_takes(repo, name, &url) {
         return Ok(Attempt::NotSigned(reason));
     }
-    ceremony::show(json, &view(request, name, &live.identity));
+    ceremony::show(json, &view(request, name, &live.identity, &url));
     if !ceremony::acknowledge(&format!("sign tag {} on {}?", shown(name), short(commit)))? {
         return Ok(Attempt::NotSigned("declined".to_string()));
     }
@@ -142,10 +148,11 @@ pub(super) fn sign(
         Err(reason) => return Ok(Attempt::Failed(reason)),
     };
     // The verified object, by its id: the ref is the session's to move.
-    if let Err(error) = repo.push_tag(REMOTE, name, &object) {
+    if let Err(error) = repo.push_tag(&url, name, &object) {
         return Ok(Attempt::Failed(format!(
-            "tag {name} is signed at {} and not pushed: {error}. Push it with `git push {REMOTE} {object}:refs/tags/{name}`",
-            short(&object)
+            "tag {name} is signed at {} and not pushed: {error}. Push it with `git push {} {object}:refs/tags/{name}`",
+            short(&object),
+            shown(&url)
         )));
     }
     // jj reads the new tag at its next import in any case, so a failure
@@ -156,25 +163,24 @@ pub(super) fn sign(
     Ok(Attempt::Signed(object))
 }
 
-/// The remote can take the tag: the pinned push has a credential for it,
-/// and the remote has no tag of that name. A remote that does not answer
-/// is a refusal too, because the push after the key would fail.
-fn remote_takes(repo: &Repo, name: &str) -> Result<Result<(), String>, Error> {
-    if let Some(url) = repo.push_url(REMOTE)?
-        && !repo::transport_can_authenticate(&url)
-    {
-        return Ok(Err(format!(
-            "no credential for {url}: the pinned push runs `gh auth git-credential` and the system and user credential helpers, never a repository-scope one. Log in with `gh auth login` or use an SSH remote"
-        )));
+/// The repository at `url` can take the tag: the push has a credential for
+/// it, and it has no tag of that name. A remote that does not answer is a
+/// refusal too, because the push after the key would fail.
+fn remote_takes(repo: &Repo, name: &str, url: &str) -> Result<(), String> {
+    if !repo::transport_can_authenticate(url) {
+        return Err(format!(
+            "no credential for {}: the push runs `gh auth git-credential` and the system and user credential helpers, never a repository-scope one. Log in with `gh auth login` or use an SSH remote",
+            shown(url)
+        ));
     }
-    Ok(match repo.remote_tag(REMOTE, name) {
+    match repo.remote_tag(url, name) {
         Ok(None) => Ok(()),
         Ok(Some(object)) => Err(format!(
             "stale: {REMOTE} already has tag {name} at {}",
             short(&object)
         )),
         Err(reason) => Err(format!("cannot read the tags of {REMOTE}: {reason}")),
-    })
+    }
 }
 
 /// The request still holds right before the key: no tag of that name
@@ -238,9 +244,9 @@ fn holds(
 }
 
 /// What the owner sees before the key signs a tag: the tag, the commit
-/// with its author and subject as the repository has them, where the tag
-/// is pushed, and the proof.
-fn view(request: &Request, name: &str, commit: &Identity) -> String {
+/// with its author and subject as the repository has them, the remote and
+/// the URL that the tag is pushed to, and the proof.
+fn view(request: &Request, name: &str, commit: &Identity, url: &str) -> String {
     let mut lines = vec![
         format!("tag          {}", shown(name)),
         format!("commit       {}", commit.commit_id),
@@ -250,7 +256,7 @@ fn view(request: &Request, name: &str, commit: &Identity) -> String {
             shown(commit.description.lines().next().unwrap_or(""))
         ),
         format!("workspace    {}", shown(&request.workspace)),
-        format!("push to      {REMOTE}"),
+        format!("push to      {REMOTE} {}", shown(url)),
     ];
     lines.extend(ceremony::receipt_lines(request));
     let mut out = lines.join("\n");

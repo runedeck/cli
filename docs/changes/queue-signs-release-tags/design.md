@@ -42,15 +42,35 @@ The record of a tag request holds `"kind": "tag"`, `"tag": "<TAG>"`, the commit'
 | The queue resolves the commit | `jj git export`, then `git rev-parse --verify <id>^{commit}`, else `git rev-parse --verify refs/heads/<name>^{commit}` |
 | The queue checks the name | `git check-ref-format refs/tags/<TAG>`, and a refusal of a name that starts with `-` |
 | The queue checks that a branch holds the commit | `git for-each-ref --count=1 --contains <commit> refs/heads/ refs/remotes/` |
-| The signer asks the remote | `git remote get-url --push origin`, `gh auth status --hostname <host>` for an HTTPS URL, and `git ls-remote --refs origin refs/tags/<TAG>` |
+| The signer reads the destination | `git config --get-all remote.origin.pushurl`, else `git config --get-all remote.origin.url`. One value is the destination. No value, several values, or a value that starts with `-` is a refusal |
+| The signer asks the remote | `gh auth status --hostname <host>` for an HTTPS URL, and `git ls-remote --refs <url> refs/tags/<TAG>` through the transport git |
 | The owner answers | one `y` from `/dev/tty`, or from the file `RUNE_SIGN_TTY` names in tests |
 | The signer signs the tag | `git -c core.hooksPath=<empty dir> -c gpg.program=<owner's program> -c gpg.openpgp.program=<owner's program> -c gpg.format=openpgp tag --sign --message=<TAG> --local-user=<owner's key> <TAG> <commit id>` |
 | The signer reads the tag back | `git rev-parse refs/tags/<TAG>`, `git cat-file -t <object>`, `git rev-parse <object>^{commit}` |
 | The signer verifies the tag | `git verify-tag --raw <object>` with the same gpg pins, and the fingerprint looked up in `KEYS` of `refs/remotes/origin/<main\|master\|trunk>` |
 | The signer takes back a bad tag | `git update-ref -d refs/tags/<TAG> <object>` |
-| The signer pushes | `git push --no-follow-tags --no-signed --recurse-submodules=no origin <object>:refs/tags/<TAG>` with the transport pins of the queue: no hooks, plain `ssh`, no askpass, the system and user credential helpers, and `gh auth git-credential`. `<object>` is the id of the tag object that the signer verified, so a ref that moved after the check changes nothing that is sent. The three options override `push.followTags`, `push.gpgSign`, and `push.recurseSubmodules`, so the push sends that one tag and runs no gpg program |
+| The signer pushes | `git push --no-follow-tags --no-signed --recurse-submodules=no <url> <object>:refs/tags/<TAG>` through the transport git. `<url>` is the text the view showed. `<object>` is the id of the tag object that the signer verified, so a ref that moved after the check changes nothing that is sent. The three options override `push.followTags`, `push.gpgSign`, and `push.recurseSubmodules`, so the push sends that one tag and runs no gpg program |
+| The signer refreshes `KEYS` | `git fetch --no-tags --no-write-fetch-head <url> +refs/heads/<main\|master\|trunk>:refs/rune/fetched` through the transport git, then `git update-ref refs/remotes/origin/<branch> <commit>` in the repository with no hooks |
 
 The owner's program and key come from `signing.backends.gpg.program` and `signing.key` at the user scope of the jj config, as they do for `jj sign`. Without a `signing.key`, git selects the key, and the `KEYS` check refuses a signature from any other key.
+
+## The transport git
+
+The repository's git config belongs to the session, and git reads many transport settings from it. `remote.<name>.uploadpack` and `remote.<name>.receivepack` name a program for each side of a connection. `url.<base>.insteadOf` rewrites the address. `http.proxy` and `http.sslVerify` change the route and the TLS check. A pin for each key is always one key behind the next git release.
+
+So the queue does not run a listing, a fetch, or a push in the repository. It makes a git directory of its own for each call, in a temporary folder, with `HEAD`, a config that holds `core.bare` alone, and an empty `hooks/` folder. It runs `git --git-dir <that folder>` with `GIT_OBJECT_DIRECTORY` set to the repository's object store. That git reads the owner's system and user config and no config of the repository. A fetch writes its objects into the repository's object store, and a push reads them from there.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| The remote | the URL, never the name `origin` | No `remote.<name>` section applies to a URL that the config does not name |
+| `GIT_ALLOW_PROTOCOL` | `file:git:http:https:ssh` | A URL such as `ext::<command>` or `<helper>::<address>` would start a program that the URL names |
+| `gc.auto`, `maintenance.auto`, and `--no-auto-maintenance` on the fetch | `0`, `false` | The object store is the repository's, and this git directory holds almost none of its refs. An automatic gc would judge the repository's objects unreachable and prune them |
+| `core.hooksPath` | the empty `hooks/` folder | No hook runs, the owner's own hooks included |
+| `core.sshCommand`, `core.askPass`, `core.gitProxy` | `ssh`, empty, empty | As before this change |
+| `credential.helper` | the system and user helpers, then `gh auth git-credential` | As before this change |
+| `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` | removed | A variable that names another repository would bring its config or objects back |
+
+The URL comes from the repository's config as data. The view shows it as `push to origin <url>`, and the push takes the same text, so a config that changes while the owner reads moves nothing. An `insteadOf` rule in the owner's own user config still applies, because the owner wrote it.
 
 ## States
 
@@ -64,9 +84,9 @@ The owner's program and key come from `signing.backends.gpg.program` and `signin
 
 - `sign.tag_exists`: `tag <TAG> already exists at <short id>`.
 - Queue refusals: `<TAG> is not a tag name git accepts`, `no commit <COMMIT> in <workspace>: name a commit id or a bookmark`, `commit <short id> is on no bookmark and no remote branch: tag a commit that a branch holds`, `tag <TAG> already has request <id>: drop it or let it go stale`.
-- The view has `tag`, `commit` with the author and the subject on the next line, `workspace`, `push to origin`, `proof`, `kept`, and `exit`. The prompt is `sign tag <TAG> on <short id>? [y/N]`. A decline reports `declined`.
-- Before the key: `stale: origin already has tag <TAG> at <short id>`, `cannot read the tags of origin: <error>`, `no credential for <url>: ...`. The request stays current.
-- After the key: `signature from key <fingerprint> is not in KEYS. The tag was removed`, `<short id> is not an annotated tag`, `tag object <short id> does not name commit <short id>`, and `tag <TAG> is signed at <short id> and not pushed: <error>. Push it with git push origin <object>:refs/tags/<TAG>`. Each is recorded as a failure.
+- The view has `tag`, `commit` with the author and the subject on the next line, `workspace`, `push to origin <url>`, `proof`, `kept`, and `exit`. The prompt is `sign tag <TAG> on <short id>? [y/N]`. A decline reports `declined`.
+- Before the key: `stale: origin already has tag <TAG> at <short id>`, `cannot read the tags of origin: <error>`, `no credential for <url>: ...`, `no remote origin in <workspace>: a signed tag is pushed to origin`, `origin has <n> push URLs: the queue pushes a tag to one`, and `the URL of origin starts with a hyphen, and git would read it as an option`. The request stays current.
+- After the key: `signature from key <fingerprint> is not in KEYS. The tag was removed`, `<short id> is not an annotated tag`, `tag object <short id> does not name commit <short id>`, and `tag <TAG> is signed at <short id> and not pushed: <error>. Push it with git push <url> <object>:refs/tags/<TAG>`. Each is recorded as a failure.
 - `--json` on `queue --tag` prints `"kind": "tag"` and `"tag"`, and no `"bookmark"`. `--json` on `next` and `all` prints `"tag"`, `"commit"` (the tagged commit), `"object"` (the tag object), and `"pushed": "origin"`.
 
 ## Removed commands and code
@@ -87,6 +107,10 @@ The owner's program and key come from `signing.backends.gpg.program` and `signin
 - git signs the tag, so the gpg shim that guards `jj sign` does not see the payload. The risk the shim closes does not apply: git builds the tag object from the tag name and the full commit id that the queue passes, and no revset or alias stands between them. The signer reads the tag back and checks the commit it names.
 - The tagger line of the tag comes from the git config, as it does for `rune sign --tag`. A session can set `user.name` in the repository's config. The signature is still the owner's. The view shows the commit and does not show the tagger.
 - A push that fails after the key leaves a signed, verified tag in the repository and a failed request. The message names the push command. The checks before the key make this rare: the remote answered, it had no such tag, and the push could authenticate.
+- The URL of `origin` is the session's to set. The view shows it, and the owner approves it with the tag. A URL that is a local path is a repository on the owner's machine, and its own receive hooks run when the push arrives there. The listing before the key runs no hook of that repository.
+- The `KEYS` refresh reads the URL of `origin` too, before the key and with no view. A session that points `origin` at another repository changes which `KEYS` the check reads. The owner's own gpg program and key still sign, so a wrong `KEYS` can make the check fail or pass, and it cannot change who signed.
+- `rune sign --tag` and `rune sign --amend` run in the owner's checkout with the repository's whole config: its gpg program, its hooks, and its transport settings. This change does not move them to the transport git. Use the queue for a repository that a session can write.
+- A partial clone keeps its promisor remote in the repository's config, which the transport git does not read. A push from a partial clone that lacks an object fails with git's own error.
 - A release tag on a commit that only a local bookmark holds publishes that commit with the tag. The queue does not require the commit to be on the remote, as `rune sign --tag` does not. The owner sees the commit before the key.
 - The retry after a timeout reads gpg's own output from git's error text. git 2.54.0 prints it, and the tests ran on that version. A git that prints only `gpg failed to sign the data` gives the signer no way to tell a timeout from another failure, so it does not retry, and the request stays current.
 - The embedded skeleton under `templates/skeleton/` still carries the `owner-seal` workflow and a ruleset that requires it. A project that `rune init` creates from this build gets a check that asks for an open-seal, and no `rune` can write one. A separate change updates the embedded copy.
