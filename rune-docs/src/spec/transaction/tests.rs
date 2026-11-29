@@ -305,6 +305,9 @@ fn lock_contention_preserves_the_permanent_lock_file() {
     windows,
     ignore = "the inherited copy is a Unix descriptor that shares the flock"
 )]
+// The transaction holds the lock only to drop it, so the field has an
+// underscore name. This test reads the field to copy the descriptor.
+#[allow(clippy::used_underscore_binding)]
 fn a_dropped_transaction_releases_the_lock_that_a_duplicate_descriptor_shares() {
     let fixture = transaction_fixture();
     let transaction = acquire(&fixture.spec_root).unwrap();
