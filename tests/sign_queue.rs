@@ -2943,12 +2943,22 @@ fn a_repository_level_gpg_program_and_hook_never_run_for_a_tag() {
     ] {
         run(git(fixture).args(["config", key]).arg(value));
     }
+    // The remote takes a signed push, and the repository asks git to sign
+    // one when the remote does. git would sign the push certificate with
+    // the gpg program of the repository's config.
     for (key, value) in [
         ("user.signingkey", "0000000000000000"),
         ("tag.gpgSign", "false"),
+        ("push.gpgSign", "if-asked"),
     ] {
         run(git(fixture).args(["config", key, value]));
     }
+    let mut nonce = Process::new("git");
+    nonce
+        .arg("--git-dir")
+        .arg(&release.remote)
+        .args(["config", "receive.certNonceSeed", "seed"]);
+    run(&mut nonce);
 
     let log = outside(fixture, "tag-gpg.log", "");
     let output = at_the_key(&release, "next")
@@ -2984,4 +2994,87 @@ fn a_repository_level_gpg_program_and_hook_never_run_for_a_tag() {
             .contains(&format!("-bsau {OWNER_FINGERPRINT}")),
         "the owner's key signed, not the repository's"
     );
+}
+
+/// An annotated tag on the base commit that the owner never saw, and
+/// `push.followTags` set in the repository's config and in the owner's own.
+/// With that setting, a push of one tag also sends every annotated tag that
+/// the pushed commit reaches.
+fn follow_tags_with_an_extra_tag(release: &Release) {
+    let fixture = &release.fixture;
+    run(git(fixture).args([
+        "tag",
+        "--annotate",
+        "--message",
+        "extra",
+        "extra-release",
+        &release.base,
+    ]));
+    run(git(fixture).args(["config", "push.followTags", "true"]));
+    let mut owner = fs::read_to_string(&fixture.git_config).expect("git config");
+    owner.push_str("[push]\n\tfollowTags = true\n");
+    fs::write(&fixture.git_config, owner).expect("git config");
+}
+
+/// The refs the remote holds, one name per line.
+fn remote_refs(release: &Release) -> String {
+    let mut refs = Process::new("git");
+    refs.arg("--git-dir")
+        .arg(&release.remote)
+        .args(["for-each-ref", "--format=%(refname)"]);
+    run(&mut refs)
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_queued_tag_push_sends_that_one_tag_although_follow_tags_is_set() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    follow_tags_with_an_extra_tag(&release);
+    queue_tag(&release, "v1.2.3");
+    let log = outside(fixture, "tag-gpg.log", "");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("signed tag v1.2.3"));
+    assert!(local_tag(fixture, "extra-release").is_some());
+    assert_eq!(tag_in(&release.remote, "extra-release"), None);
+    // `signed_release_tag` holds the remote to `main` and the one tag.
+    signed_release_tag(&release, "v1.2.3", &log);
+}
+
+/// `rune sign --tag` pushes the tag itself, with the same rule: that one
+/// tag, whatever `push.followTags` says.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_push_sends_that_one_tag_although_follow_tags_is_set() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    follow_tags_with_an_extra_tag(&release);
+    // The direct command signs through git's own settings.
+    let fake_gpg = fixture.workspace.parent().expect("home").join("fake-gpg");
+    run(git(fixture).args(["config", "gpg.program"]).arg(&fake_gpg));
+    run(git(fixture).args(["config", "user.signingkey", OWNER_FINGERPRINT]));
+    rune(fixture)
+        .args(["sign", "--tag", "v3.0.0", &release.base])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "signed tag v3.0.0 pushed to origin",
+        ));
+    assert!(tag_in(&release.remote, "v3.0.0").is_some());
+    assert_eq!(remote_refs(&release), "refs/heads/main\nrefs/tags/v3.0.0");
 }

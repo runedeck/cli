@@ -48,7 +48,7 @@ The record of a tag request holds `"kind": "tag"`, `"tag": "<TAG>"`, the commit'
 | The signer reads the tag back | `git rev-parse refs/tags/<TAG>`, `git cat-file -t <object>`, `git rev-parse <object>^{commit}` |
 | The signer verifies the tag | `git verify-tag --raw <object>` with the same gpg pins, and the fingerprint looked up in `KEYS` of `refs/remotes/origin/<main\|master\|trunk>` |
 | The signer takes back a bad tag | `git update-ref -d refs/tags/<TAG> <object>` |
-| The signer pushes | `git push origin refs/tags/<TAG>:refs/tags/<TAG>` with the transport pins of the queue: no hooks, plain `ssh`, no askpass, the system and user credential helpers, and `gh auth git-credential` |
+| The signer pushes | `git push --no-follow-tags --no-signed --recurse-submodules=no origin refs/tags/<TAG>:refs/tags/<TAG>` with the transport pins of the queue: no hooks, plain `ssh`, no askpass, the system and user credential helpers, and `gh auth git-credential`. The three options override `push.followTags`, `push.gpgSign`, and `push.recurseSubmodules`, so the push sends that one tag and runs no gpg program |
 
 The owner's program and key come from `signing.backends.gpg.program` and `signing.key` at the user scope of the jj config, as they do for `jj sign`. Without a `signing.key`, git selects the key, and the `KEYS` check refuses a signature from any other key.
 

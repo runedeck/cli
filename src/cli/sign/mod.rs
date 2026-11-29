@@ -152,7 +152,15 @@ fn amend_head() -> Result<i32, Error> {
     run_interactive_git(&["verify-commit", "HEAD"])?;
     let remote = branch_push_remote(&branch)?;
     let refspec = branch_push_refspec(&branch);
-    run_interactive_git(&["push", "--force-with-lease", &remote, &refspec])?;
+    // The push names one branch. `push.followTags` would add every
+    // annotated tag the head reaches.
+    run_interactive_git(&[
+        "push",
+        "--force-with-lease",
+        "--no-follow-tags",
+        &remote,
+        &refspec,
+    ])?;
     let head = git_stdout(&["rev-parse", "HEAD"])?;
     println!("re-signed {branch} @ {head}");
     Ok(0)
@@ -202,7 +210,9 @@ fn sign_tag(name: &str, commit: &str) -> Result<i32, Error> {
     run_interactive_git(&["verify-tag", name])?;
     let remote = tag_push_remote()?;
     let refspec = tag_push_refspec(name);
-    run_interactive_git(&["push", &remote, &refspec])?;
+    // That one tag: `push.followTags` would add every annotated tag the
+    // commit reaches, and the owner signed and verified this one alone.
+    run_interactive_git(&["push", "--no-follow-tags", &remote, &refspec])?;
     println!("signed tag {name} pushed to {remote}");
     Ok(0)
 }

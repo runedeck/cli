@@ -15,7 +15,7 @@
 
 - [x] 2.1 Parser tests: `rune sign` alone, each removed form, each kept form, and the tag forms
 - [x] 2.2 Unit tests: the tag record, the tag states, a tag request that blocks nothing, and a record of a removed kind
-- [x] 2.3 Integration tests in `tests/sign_queue.rs` with a fake gpg: a tag queued, shown, signed, verified, pushed, and pruned. The queue refusals, a drop, both stale cases, a decline, a tag the remote already has, a cancel and a timeout, a key outside `KEYS`, a repository-level gpg program and hook, and an old seal record
+- [x] 2.3 Integration tests in `tests/sign_queue.rs` with a fake gpg: a tag queued, shown, signed, verified, pushed, and pruned. The queue refusals, a drop, both stale cases, a decline, a tag the remote already has, a cancel and a timeout, a key outside `KEYS`, a repository-level gpg program and hook, a signed push, `push.followTags` for the queued and the direct tag push, and an old seal record
 - [x] 2.4 `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`, and `cargo test --workspace --all-features`
 - [x] 2.5 `rune spec validate queue-signs-release-tags` and `rune docs check`
 - [ ] 2.6 Recorded proof under `docs/proofs/queue-signs-release-tags/`: the real `rune` queues and signs a tag, and another model approves the record
