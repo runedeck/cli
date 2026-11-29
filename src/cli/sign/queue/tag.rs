@@ -126,16 +126,94 @@ pub(super) fn sign(
         Ok(url) => url,
         Err(reason) => return Ok(Attempt::NotSigned(reason)),
     };
-    if let Err(reason) = remote_takes(repo, name, &url) {
+    if let Err(reason) = remote_takes(repo, name, REMOTE, &url) {
         return Ok(Attempt::NotSigned(reason));
     }
     ceremony::show(json, &view(request, name, &live.identity, &url));
     if !ceremony::acknowledge(&format!("sign tag {} on {}?", shown(name), short(commit)))? {
         return Ok(Attempt::NotSigned("declined".to_string()));
     }
+    create_verify_push(repo, name, commit, &url, signing, keys, || {
+        still_wanted(repo, name, commit)
+    })
+}
+
+/// `rune sign --tag <TAG> [COMMIT]`: the owner signs a tag now, with no
+/// request and no prompt. It is the queue's own path from the remote check
+/// on: the same destination, the same signing, the same check against
+/// `KEYS`, and the same push of the verified object. The repository's git
+/// config has no part in any of them.
+pub(crate) fn direct(name: &str, revision: Option<&str>) -> Result<i32, Error> {
+    let refused = |reason: String| Error::new(ErrorKind::Config, reason);
+    let repo = Repo::open_checkout(&super::start_path(None)?)?;
+    if !repo.valid_tag_name(name)? {
+        return Err(refused(format!(
+            "{} is not a tag name git accepts",
+            shown(name)
+        )));
+    }
+    if let Some(object) = repo.tag_object(name)? {
+        return Err(
+            refused(format!("tag {name} already exists at {}", short(&object)))
+                .with_code("sign.tag_exists"),
+        );
+    }
+    // A commit id or a bookmark, as the queue takes it, or else a revision
+    // of this checkout such as `HEAD`, which is the default.
+    let revision = revision.unwrap_or("HEAD");
+    let commit = match repo.named_commit(revision)? {
+        Some(commit) => Some(commit),
+        None => repo.checkout_commit(revision)?,
+    }
+    .ok_or_else(|| {
+        refused(format!(
+            "no commit {} in {}",
+            shown(revision),
+            repo.workspace.display()
+        ))
+    })?;
+    let remote = crate::cli::sign::tag_push_remote()?;
+    let url = repo.push_destination(&remote)?.map_err(&refused)?;
+    remote_takes(&repo, name, &remote, &url).map_err(&refused)?;
+    let signing = Signing::owner_of(&repo)?;
+    let keys = super::owner_keys(&repo)?;
+    println!(
+        "tag {} on {} goes to {remote} {}",
+        shown(name),
+        short(&commit),
+        shown(&url)
+    );
+    let attempt = create_verify_push(&repo, name, &commit, &url, &signing, &keys, || {
+        Ok(match repo.tag_object(name)? {
+            Some(object) => Err(format!("tag {name} exists at {}", short(&object))),
+            None => Ok(()),
+        })
+    })?;
+    match attempt {
+        Attempt::Signed(_) => {
+            println!("signed tag {name} pushed to {remote}");
+            Ok(0)
+        }
+        Attempt::NotSigned(reason) | Attempt::Failed(reason) => Err(refused(reason)),
+    }
+}
+
+/// What the queue and `rune sign --tag` share once the owner agreed: sign
+/// the annotated tag at the key, read it back, verify it against `KEYS`,
+/// and push the verified object to `url`. `still_holds` runs before every
+/// attempt at the key, and its refusal stops the run with nothing signed.
+fn create_verify_push(
+    repo: &Repo,
+    name: &str,
+    commit: &str,
+    url: &str,
+    signing: &Signing,
+    keys: &[String],
+    mut still_holds: impl FnMut() -> Result<Result<(), String>, Error>,
+) -> Result<Attempt, Error> {
     let label = format!("tag {name}");
     let signed = ceremony::retry_at_the_key(&label, || {
-        if let Err(reason) = still_wanted(repo, name, commit)? {
+        if let Err(reason) = still_holds()? {
             return Ok(Err(reason));
         }
         repo.sign_tag(name, commit, signing).map(Ok)
@@ -148,11 +226,11 @@ pub(super) fn sign(
         Err(reason) => return Ok(Attempt::Failed(reason)),
     };
     // The verified object, by its id: the ref is the session's to move.
-    if let Err(error) = repo.push_tag(&url, name, &object) {
+    if let Err(error) = repo.push_tag(url, name, &object) {
         return Ok(Attempt::Failed(format!(
             "tag {name} is signed at {} and not pushed: {error}. Push it with `git push {} {object}:refs/tags/{name}`",
             short(&object),
-            shown(&url)
+            shown(url)
         )));
     }
     // jj reads the new tag at its next import in any case, so a failure
@@ -166,7 +244,7 @@ pub(super) fn sign(
 /// The repository at `url` can take the tag: the push has a credential for
 /// it, and it has no tag of that name. A remote that does not answer is a
 /// refusal too, because the push after the key would fail.
-fn remote_takes(repo: &Repo, name: &str, url: &str) -> Result<(), String> {
+fn remote_takes(repo: &Repo, name: &str, remote: &str, url: &str) -> Result<(), String> {
     if !repo::transport_can_authenticate(url) {
         return Err(format!(
             "no credential for {}: the push runs `gh auth git-credential` and the system and user credential helpers, never a repository-scope one. Log in with `gh auth login` or use an SSH remote",
@@ -176,10 +254,10 @@ fn remote_takes(repo: &Repo, name: &str, url: &str) -> Result<(), String> {
     match repo.remote_tag(url, name) {
         Ok(None) => Ok(()),
         Ok(Some(object)) => Err(format!(
-            "stale: {REMOTE} already has tag {name} at {}",
+            "stale: {remote} already has tag {name} at {}",
             short(&object)
         )),
-        Err(reason) => Err(format!("cannot read the tags of {REMOTE}: {reason}")),
+        Err(reason) => Err(format!("cannot read the tags of {remote}: {reason}")),
     }
 }
 

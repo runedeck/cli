@@ -42,6 +42,20 @@ A session controls the repository's configuration. When the signer lists, fetche
 - **WHEN** the repository's configuration names a program for the connection and rewrites the remote's address to another repository
 - **THEN** the program never runs, the view names the recorded address, and the tag reaches that address alone
 
+### Requirement: A direct request takes the queue's protection
+
+The owner can ask the signer directly for a release tag, or for a new signature on the head commit, with no request in the queue. For both, the signer MUST sign with the owner's program and key, MUST run no program or hook that the repository configures, and MUST reach the remote with the owner's settings alone. It MUST verify the result against the trusted-key file before it publishes anything, and MUST push the object it verified.
+
+#### Scenario: Repository configures a signing program for a direct tag
+
+- **WHEN** the owner signs a tag directly in a repository whose configuration names a signing program, a hook, and a transport program
+- **THEN** the owner's program signs, none of the three runs, and the remote receives the verified tag
+
+#### Scenario: Direct signature from another key
+
+- **WHEN** the new signature of a direct request does not match a key in the trusted-key file
+- **THEN** the signer publishes nothing, and the tag or the branch is as it was
+
 ### Requirement: The owner signs a queued tag at the key
 
 For a tag request the signer MUST show the tag, the commit with its author and subject, the remote, and the receipt, and MUST read one acknowledgment. Then it MUST create an annotated tag on the recorded commit, signed with the owner's key. The signing program and the key MUST come from the owner's user-scope configuration. The signer MUST NOT run a signing program or a hook that the repository configures. The retry rule of a head request applies.

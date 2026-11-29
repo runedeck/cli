@@ -72,6 +72,23 @@ So the queue does not run a listing, a fetch, or a push in the repository. It ma
 
 The URL comes from the repository's config as data. The view shows it as `push to origin <url>`, and the push takes the same text, so a config that changes while the owner reads moves nothing. An `insteadOf` rule in the owner's own user config still applies, because the owner wrote it.
 
+## The direct forms
+
+`rune sign --tag <TAG> [COMMIT]` and `rune sign --amend` are the owner's commands with no request in the queue. They read no setting of the repository's git config where the queue reads none. Both open the repository as a jj workspace when the folder is one, and as a plain git checkout otherwise.
+
+| Part | `rune sign --tag` | `rune sign --amend` |
+| --- | --- | --- |
+| The gpg program and key | The owner's: the user-scope jj config in a jj workspace, the user-scope git config in a plain checkout | The same |
+| The signing | `git tag --sign` with the gpg pins and no hooks, the function the queue calls | `git commit-tree -S` in the transport git: the same tree, parents, author, and message, with the owner as committer |
+| The check | The tag object is an annotated tag on the commit, and its signature is from a key in `KEYS` of the protected branch on `origin`. A tag that fails is removed | The new commit's signature is from a key in `KEYS`, before the branch moves. A commit that fails changes nothing |
+| The destination | The URL of the push remote, read as data. The command prints it before it signs | The same |
+| The push | The verified tag object by its id, through the transport git | The new commit by its id, through the transport git, under a lease on the commit the remote held at the last fetch |
+| The prompt | None: the owner named the tag and the commit | None |
+
+`rune sign --tag` shares the function `create_verify_push` in `tag.rs` with the queue, so the two cannot drift apart. `COMMIT` is a commit id or a bookmark, as in the queue, or else a revision of the checkout such as `HEAD`, which is the default.
+
+`rune sign --amend` does not run `git commit --amend`. That command reads the index, the work tree, the hooks, the filters, and the gpg program of the repository's config. The signer writes a signed copy of the head with `git commit-tree`, then moves the branch from the old commit to the copy with one compare-and-swap. The tree is the same, so the index and the work tree need no change, and staged changes stay staged. `HEAD` is detached in a jj workspace, so `--amend` works in a plain git checkout only. In a jj workspace the owner queues the head.
+
 ## States
 
 - `current`: no tag of that name exists, and a bookmark or a remote branch holds the commit.
@@ -105,11 +122,12 @@ The URL comes from the repository's config as data. The view shows it as `push t
 ## Risks
 
 - git signs the tag, so the gpg shim that guards `jj sign` does not see the payload. The risk the shim closes does not apply: git builds the tag object from the tag name and the full commit id that the queue passes, and no revset or alias stands between them. The signer reads the tag back and checks the commit it names.
-- The tagger line of the tag comes from the git config, as it does for `rune sign --tag`. A session can set `user.name` in the repository's config. The signature is still the owner's. The view shows the commit and does not show the tagger.
+- The tagger line of the tag takes `user.name` and `user.email` from the owner's own git config when it names them. When it names neither, git reads the repository's config, which a session can write. The signature is still the owner's. The view shows the commit and does not show the tagger.
 - A push that fails after the key leaves a signed, verified tag in the repository and a failed request. The message names the push command. The checks before the key make this rare: the remote answered, it had no such tag, and the push could authenticate.
 - The URL of `origin` is the session's to set. The view shows it, and the owner approves it with the tag. A URL that is a local path is a repository on the owner's machine, and its own receive hooks run when the push arrives there. The listing before the key runs no hook of that repository.
 - The `KEYS` refresh reads the URL of `origin` too, before the key and with no view. A session that points `origin` at another repository changes which `KEYS` the check reads. The owner's own gpg program and key still sign, so a wrong `KEYS` can make the check fail or pass, and it cannot change who signed.
-- `rune sign --tag` and `rune sign --amend` run in the owner's checkout with the repository's whole config: its gpg program, its hooks, and its transport settings. This change does not move them to the transport git. Use the queue for a repository that a session can write.
+- `rune sign --verify` still reads `KEYS` from the work tree and runs `git verify-tag` or `git verify-commit` with the repository's config, its gpg program included. It signs nothing and pushes nothing.
+- `rune sign --amend` rebuilds the commit from its tree, parents, author, and message. A commit with another header, such as `encoding` or the `change-id` that jj writes, is refused, because the copy would drop that header.
 - A partial clone keeps its promisor remote in the repository's config, which the transport git does not read. A push from a partial clone that lacks an object fails with git's own error.
 - A release tag on a commit that only a local bookmark holds publishes that commit with the tag. The queue does not require the commit to be on the remote, as `rune sign --tag` does not. The owner sees the commit before the key.
 - The retry after a timeout reads gpg's own output from git's error text. git 2.54.0 prints it, and the tests ran on that version. A git that prints only `gpg failed to sign the data` gives the signer no way to tell a timeout from another failure, so it does not retry, and the request stays current.

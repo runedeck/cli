@@ -1088,6 +1088,38 @@ fn a_git_graft_never_hides_a_parent_from_the_range() {
     assert_eq!(grafted, expected, "the graft hid {c} from the range");
 }
 
+/// A signed copy is rebuilt from the tree, the parents, the author, and the
+/// message. An old signature is left behind, and a commit with any other
+/// header is refused, because the copy would drop that header.
+#[test]
+fn a_signed_copy_reads_what_it_keeps_and_refuses_what_it_would_drop() {
+    use super::repo::RawCommit;
+    let raw = "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+               parent 1111111111111111111111111111111111111111\n\
+               parent 2222222222222222222222222222222222222222\n\
+               author Model One <model-one@example.com> 1789482678 +0200\n\
+               committer Owner <owner@example.com> 1789482999 +0000\n\
+               gpgsig -----BEGIN PGP SIGNATURE-----\n \n old\n -----END PGP SIGNATURE-----\n\
+               \n\
+               feat: work\n\nA body line.\n";
+    let commit = RawCommit::parse(raw).expect("a plain commit parses");
+    assert_eq!(commit.tree, "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    assert_eq!(commit.parents.len(), 2);
+    assert_eq!(commit.author_name, "Model One");
+    assert_eq!(commit.author_email, "model-one@example.com");
+    assert_eq!(commit.author_date, "1789482678 +0200");
+    assert_eq!(commit.message, "feat: work\n\nA body line.\n");
+
+    let encoded = raw.replace("committer ", "encoding ISO-8859-1\ncommitter ");
+    let refused = RawCommit::parse(&encoded).expect_err("an encoding header");
+    assert!(refused.contains("`encoding`"), "{refused}");
+    let anonymous = raw.replace(
+        "author Model One <model-one@example.com> ",
+        "author nobody ",
+    );
+    assert!(RawCommit::parse(&anonymous).is_err());
+}
+
 /// The push destination is the one URL the config records for the remote.
 /// A rewrite rule of the repository does not change it, and a remote with
 /// no URL, several push URLs, or a URL that reads as an option is refused.

@@ -3,6 +3,7 @@
 //! head or range is never pushed from here. A signed tag is, once it
 //! verifies.
 
+mod amend;
 mod ceremony;
 pub(super) mod repo;
 mod shim;
@@ -22,9 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
+pub(crate) use amend::direct as amend_now;
 pub(crate) use shim::run as gpg_shim;
 pub(crate) use store::state_dir;
 use store::{Claim, Identity, Kind, RangeRequest, Receipt, Request, Status, Store, Subject};
+pub(crate) use tag::direct as tag_now;
 
 const SIGN_ATTEMPTS: usize = 3;
 

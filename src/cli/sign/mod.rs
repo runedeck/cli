@@ -11,9 +11,8 @@ mod queue;
 pub(crate) use queue::state_dir;
 
 use rune::error::ErrorKind;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// The graft file every git the signer runs reads: the null device, so no
 /// `info/grafts` line of the repository is read.
@@ -81,10 +80,10 @@ pub(crate) fn execute(
         return verify_reference(reference);
     }
     if let Some(name) = tag {
-        return sign_tag(name, tag_target(commit));
+        return queue::tag_now(name, commit);
     }
     if amend {
-        return amend_head();
+        return queue::amend_now();
     }
     Err(Error::new(
         ErrorKind::Config,
@@ -142,81 +141,6 @@ pub(crate) fn run_queue(action: super::SignAction, json: bool) -> Result<i32, Er
     }
 }
 
-/// A signature is part of the commit object, so signing an existing commit
-/// rewrites it: the head keeps its message and author, gains the owner's
-/// signature, and replaces its pushed predecessor under a lease.
-fn amend_head() -> Result<i32, Error> {
-    let branch = current_branch()?;
-    ensure_index_clean()?;
-    run_signing_git(&["commit", "--amend", "--no-edit", "--allow-empty", "-S"])?;
-    run_interactive_git(&["verify-commit", "HEAD"])?;
-    let remote = branch_push_remote(&branch)?;
-    let refspec = branch_push_refspec(&branch);
-    // The push names one branch. `push.followTags` would add every
-    // annotated tag the head reaches.
-    run_interactive_git(&[
-        "push",
-        "--force-with-lease",
-        "--no-follow-tags",
-        &remote,
-        &refspec,
-    ])?;
-    let head = git_stdout(&["rev-parse", "HEAD"])?;
-    println!("re-signed {branch} @ {head}");
-    Ok(0)
-}
-
-fn ensure_index_clean() -> Result<(), Error> {
-    if index_is_clean(None)? {
-        return Ok(());
-    }
-    Err(Error::new(
-        ErrorKind::Config,
-        "staged changes are present: unstage them before signing",
-    ))
-}
-
-pub(crate) fn index_is_clean(repository: Option<&Path>) -> Result<bool, Error> {
-    let mut command = Command::new("git");
-    pin_object_reads(&mut command);
-    if let Some(repository) = repository {
-        // An explicit repository must win over inherited hook context, where
-        // GIT_DIR and friends would silently redirect -C to the outer repo.
-        command
-            .arg("-C")
-            .arg(repository)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
-    }
-    let status = command
-        .args(["diff", "--cached", "--quiet", "--exit-code"])
-        .status()
-        .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-    if status.success() {
-        return Ok(true);
-    }
-    if status.code() == Some(1) {
-        return Ok(false);
-    }
-    Err(Error::new(
-        ErrorKind::Io,
-        "git could not inspect the staged changes",
-    ))
-}
-
-fn sign_tag(name: &str, commit: &str) -> Result<i32, Error> {
-    run_signing_git(&["tag", "--sign", "--message", name, name, commit])?;
-    run_interactive_git(&["verify-tag", name])?;
-    let remote = tag_push_remote()?;
-    let refspec = tag_push_refspec(name);
-    // That one tag: `push.followTags` would add every annotated tag the
-    // commit reaches, and the owner signed and verified this one alone.
-    run_interactive_git(&["push", "--no-follow-tags", &remote, &refspec])?;
-    println!("signed tag {name} pushed to {remote}");
-    Ok(0)
-}
-
 fn verify_reference(reference: &str) -> Result<i32, Error> {
     let allowed = keys_fingerprints(&repository_keys_path()?)?;
     let raw_status = if is_tag(reference) {
@@ -243,16 +167,7 @@ fn verify_reference(reference: &str) -> Result<i32, Error> {
     Ok(1)
 }
 
-fn current_branch() -> Result<String, Error> {
-    git_stdout(&["symbolic-ref", "--short", "HEAD"]).map_err(|_| {
-        Error::new(
-            ErrorKind::Config,
-            "HEAD is detached: check out the branch whose head you sign",
-        )
-    })
-}
-
-fn branch_push_remote(branch: &str) -> Result<String, Error> {
+pub(crate) fn branch_push_remote(branch: &str) -> Result<String, Error> {
     for key in [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_string(),
@@ -265,7 +180,7 @@ fn branch_push_remote(branch: &str) -> Result<String, Error> {
     default_push_remote()
 }
 
-fn tag_push_remote() -> Result<String, Error> {
+pub(crate) fn tag_push_remote() -> Result<String, Error> {
     match git_stdout(&["symbolic-ref", "--short", "HEAD"]) {
         Ok(branch) => branch_push_remote(&branch),
         Err(_) => default_push_remote(),
@@ -311,18 +226,6 @@ pub(crate) fn select_default_remote(configured: Option<&str>, remotes: &[&str]) 
         .map(str::to_string)
         .or_else(|| remotes.contains(&"origin").then(|| "origin".to_string()))
         .or_else(|| (remotes.len() == 1).then(|| remotes[0].to_string()))
-}
-
-pub(crate) fn branch_push_refspec(branch: &str) -> String {
-    format!("refs/heads/{branch}:refs/heads/{branch}")
-}
-
-pub(crate) fn tag_push_refspec(name: &str) -> String {
-    format!("refs/tags/{name}")
-}
-
-pub(crate) fn tag_target(commit: Option<&str>) -> &str {
-    commit.unwrap_or("HEAD")
 }
 
 pub(crate) fn tag_reference(reference: &str) -> String {
@@ -532,132 +435,6 @@ pub(crate) const IDENTITY_OVERRIDES: [&str; 6] = [
     "GIT_COMMITTER_EMAIL",
     "GIT_COMMITTER_DATE",
 ];
-
-/// Verification and push inherit stdio so interactive prompts reach the owner.
-fn run_interactive_git(args: &[&str]) -> Result<(), Error> {
-    let status = interactive_git_status(args)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::new(
-            ErrorKind::Io,
-            format!("git {} failed", args.first().unwrap_or(&"")),
-        ))
-    }
-}
-
-fn run_signing_git(args: &[&str]) -> Result<(), Error> {
-    let mut command = owner_git_command(args);
-    let terminal_stderr = std::io::stderr();
-    let mut terminal_stderr = terminal_stderr.lock();
-    run_signing_command(
-        &mut command,
-        args.first().unwrap_or(&""),
-        &mut terminal_stderr,
-    )
-}
-
-fn run_signing_command(
-    command: &mut Command,
-    operation: &str,
-    terminal_stderr: &mut impl Write,
-) -> Result<(), Error> {
-    let (status, stderr) = signing_command_status(command, terminal_stderr)?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(signing_command_error(operation, &stderr))
-    }
-}
-
-pub(crate) fn signing_command_error(operation: &str, stderr: &str) -> Error {
-    if has_gpg_signing_failure(stderr) {
-        signing_failure(operation)
-    } else {
-        git_stderr_failure(operation, stderr)
-    }
-}
-
-fn has_gpg_signing_failure(stderr: &str) -> bool {
-    stderr.lines().any(|line| {
-        if line.starts_with("error: gpg failed to sign the data") {
-            return true;
-        }
-        let Some(status) = line.strip_prefix("[GNUPG:] ") else {
-            return false;
-        };
-        let mut fields = status.split_whitespace();
-        fields.next() == Some("FAILURE") && fields.next() == Some("sign")
-    })
-}
-
-pub(crate) fn signing_failure(operation: &str) -> Error {
-    Error::new(
-        ErrorKind::Config,
-        format!(
-            "git {operation} signing failed: configure user.signingkey or a gpg key matching the committer identity"
-        ),
-    )
-}
-
-/// Signing stderr is relayed while captured so hardware-key notices stay
-/// visible and failures can still be classified after Git exits.
-fn signing_command_status(
-    command: &mut Command,
-    terminal_stderr: &mut impl Write,
-) -> Result<(std::process::ExitStatus, String), Error> {
-    let mut child = command
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-    let mut child_stderr = child.stderr.take().ok_or_else(|| {
-        Error::new(
-            ErrorKind::Io,
-            "cannot capture git stderr for signing failure attribution",
-        )
-    })?;
-    let mut captured_stderr = Vec::new();
-    let mut buffer = [0; 1024];
-    let mut terminal_is_writable = true;
-    loop {
-        let bytes_read = child_stderr.read(&mut buffer).map_err(|error| {
-            Error::new(ErrorKind::Io, format!("cannot read git stderr: {error}"))
-        })?;
-        if bytes_read == 0 {
-            break;
-        }
-        captured_stderr.extend_from_slice(&buffer[..bytes_read]);
-        if terminal_is_writable {
-            terminal_is_writable = terminal_stderr
-                .write_all(&buffer[..bytes_read])
-                .and_then(|()| terminal_stderr.flush())
-                .is_ok();
-        }
-    }
-    let status = child
-        .wait()
-        .map_err(|error| Error::new(ErrorKind::Io, format!("cannot wait for git: {error}")))?;
-    Ok((
-        status,
-        String::from_utf8_lossy(&captured_stderr).into_owned(),
-    ))
-}
-
-fn interactive_git_status(args: &[&str]) -> Result<std::process::ExitStatus, Error> {
-    owner_git_command(args)
-        .status()
-        .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))
-}
-
-fn owner_git_command(args: &[&str]) -> Command {
-    let mut command = Command::new("git");
-    for variable in IDENTITY_OVERRIDES {
-        command.env_remove(variable);
-    }
-    command.args(args);
-    pin_object_reads(&mut command);
-    command
-}
 
 fn git_stdout(args: &[&str]) -> Result<String, Error> {
     let mut command = Command::new("git");

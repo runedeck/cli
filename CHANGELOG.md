@@ -38,6 +38,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 ### Security
 
 - Run the fetch and the push of `rune sign next` with no git config of the repository. A session's config could name a program that ran for the owner.
+- Sign and push `rune sign --tag` and `rune sign --amend` with the owner's settings alone, and check both against `KEYS`. No gpg program, hook, or transport setting of the repository applies.
 
 ## [0.8.0] - 2026-11-29
 

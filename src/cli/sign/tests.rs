@@ -1,11 +1,7 @@
 use super::{
-    branch_push_refspec, colon_listing_fingerprints, index_is_clean, pin_object_reads,
-    run_signing_command, select_default_remote, signature_fingerprints, signer_lines,
-    signing_command_error, signing_failure, tag_push_refspec, tag_reference, tag_target,
-    verified_status_output,
+    colon_listing_fingerprints, pin_object_reads, select_default_remote, signature_fingerprints,
+    signer_lines, tag_reference, verified_status_output,
 };
-use rune::error::ErrorKind;
-use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
@@ -16,18 +12,6 @@ const ERROR_RAW_STATUS: &str = include_str!("fixtures/verify-raw-error.txt");
 const REVOKED_RAW_STATUS: &str = include_str!("fixtures/verify-raw-revoked.txt");
 const VALID_RAW_STATUS: &str = include_str!("fixtures/verify-raw-valid.txt");
 const UNSIGNED_RAW_STATUS: &str = include_str!("fixtures/verify-raw-unsigned.txt");
-
-struct FailingWriter;
-
-impl Write for FailingWriter {
-    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
-        Err(io::Error::other("terminal closed"))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 fn run_git(repository: &Path, arguments: &[&str]) {
     let output = Command::new("git")
@@ -44,46 +28,6 @@ fn run_git(repository: &Path, arguments: &[&str]) {
         "git failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[test]
-fn successful_signing_ignores_progress_writer_failure() {
-    let mut command = Command::new("git");
-    command.args([
-        "-c",
-        "alias.commit-progress=!echo signing-progress >&2",
-        "commit-progress",
-    ]);
-
-    let result = run_signing_command(&mut command, "commit", &mut FailingWriter);
-
-    assert!(result.is_ok());
-}
-
-#[test]
-fn staged_content_makes_the_index_unclean() {
-    let repository = TempDir::new().unwrap();
-    run_git(repository.path(), &["init", "--quiet", "--template="]);
-    run_git(repository.path(), &["config", "user.name", "Alice Example"]);
-    run_git(
-        repository.path(),
-        &["config", "user.email", "alice@example.com"],
-    );
-    run_git(repository.path(), &["config", "commit.gpgSign", "false"]);
-    let reviewed_file = repository.path().join("reviewed.txt");
-    std::fs::write(&reviewed_file, "reviewed content\n").unwrap();
-    run_git(repository.path(), &["add", "reviewed.txt"]);
-    run_git(
-        repository.path(),
-        &["commit", "--quiet", "-m", "test: baseline"],
-    );
-
-    assert!(index_is_clean(Some(repository.path())).unwrap());
-
-    std::fs::write(&reviewed_file, "staged replacement\n").unwrap();
-    run_git(repository.path(), &["add", "reviewed.txt"]);
-
-    assert!(!index_is_clean(Some(repository.path())).unwrap());
 }
 
 /// git on a scratch repository with a home of its own, so no config of the
@@ -259,56 +203,6 @@ fn configured_default_remote_precedes_origin() {
 }
 
 #[test]
-fn signing_failure_names_explicit_and_identity_selected_keys() {
-    let error = signing_failure("commit");
-
-    assert_eq!(error.kind(), ErrorKind::Config);
-    assert!(error.message().contains("user.signingkey"));
-    assert!(error.message().contains("committer identity"));
-}
-
-#[test]
-fn gpg_status_failure_is_attributed_to_the_signing_key() {
-    let error = signing_command_error(
-        "commit",
-        "[GNUPG:] FAILURE sign 17\nfatal: failed to write commit object",
-    );
-
-    assert_eq!(error.kind(), ErrorKind::Config);
-    assert!(error.message().contains("user.signingkey"));
-}
-
-#[test]
-fn gpg_error_text_is_attributed_to_the_signing_key() {
-    let error = signing_command_error(
-        "tag",
-        "error: gpg failed to sign the data:\ngpg: signing failed: No secret key",
-    );
-
-    assert_eq!(error.kind(), ErrorKind::Config);
-    assert!(error.message().contains("user.signingkey"));
-}
-
-#[test]
-fn non_signing_git_failure_preserves_git_stderr() {
-    let error = signing_command_error("tag", "fatal: tag 'v1.2.3' already exists");
-
-    assert_eq!(error.kind(), ErrorKind::Io);
-    assert!(error.message().contains("tag 'v1.2.3' already exists"));
-    assert!(!error.message().contains("signing key"));
-}
-
-#[test]
-fn tag_target_defaults_to_head() {
-    assert_eq!(tag_target(None), "HEAD");
-}
-
-#[test]
-fn tag_target_uses_named_commit() {
-    assert_eq!(tag_target(Some("release-commit")), "release-commit");
-}
-
-#[test]
 fn short_tag_name_resolves_to_a_full_reference() {
     assert_eq!(tag_reference("v1.2.3"), "refs/tags/v1.2.3");
 }
@@ -316,19 +210,6 @@ fn short_tag_name_resolves_to_a_full_reference() {
 #[test]
 fn full_tag_reference_remains_unchanged() {
     assert_eq!(tag_reference("refs/tags/v1.2.3"), "refs/tags/v1.2.3");
-}
-
-#[test]
-fn tag_push_refspec_names_only_the_tag() {
-    assert_eq!(tag_push_refspec("v1.2.3"), "refs/tags/v1.2.3");
-}
-
-#[test]
-fn branch_push_refspec_never_uses_upstream_merge_ref_as_destination() {
-    assert_eq!(
-        branch_push_refspec("review"),
-        "refs/heads/review:refs/heads/review"
-    );
 }
 
 #[test]

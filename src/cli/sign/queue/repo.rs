@@ -108,6 +108,94 @@ impl Repo {
         })
     }
 
+    /// The repository a path belongs to for `rune sign --tag` and
+    /// `rune sign --amend`: a jj workspace when the path is in one, else a
+    /// plain git checkout. A plain checkout has no jj, so the signer writes
+    /// through git alone there.
+    pub(crate) fn open_checkout(path: &Path) -> Result<Self, Error> {
+        if let Ok(repo) = Self::open(path) {
+            return Ok(repo);
+        }
+        let mut command = Command::new("git");
+        command.arg("-C").arg(path).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ]);
+        let output = pin_object_reads(&mut command)
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        let located = String::from_utf8_lossy(&output.stdout);
+        let mut lines = located.lines();
+        let (true, Some(workspace), Some(git_dir)) =
+            (output.status.success(), lines.next(), lines.next())
+        else {
+            return Err(Error::new(
+                ErrorKind::Config,
+                format!(
+                    "{} is not inside a jj workspace or a git checkout",
+                    path.display()
+                ),
+            ));
+        };
+        Ok(Self {
+            workspace: canonical(Path::new(workspace)),
+            git_dir: canonical(Path::new(git_dir)),
+            jj: false,
+        })
+    }
+
+    /// git in the checkout itself, for the two facts that belong to one
+    /// checkout and not to the store: the branch that `HEAD` names and the
+    /// commit a revision such as `HEAD` means there. Both are reads.
+    fn checkout_git(&self) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("--no-pager")
+            .arg("-C")
+            .arg(&self.workspace)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        for variable in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            command.env_remove(variable);
+        }
+        pin_object_reads(&mut command);
+        command
+    }
+
+    /// The branch `HEAD` names in the checkout, `None` when `HEAD` is
+    /// detached, as it always is in a jj workspace.
+    pub(crate) fn current_branch(&self) -> Result<Option<String>, Error> {
+        let output = self
+            .checkout_git()
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((output.status.success() && !branch.is_empty()).then_some(branch))
+    }
+
+    /// The commit a revision names in the checkout, such as `HEAD` or
+    /// `HEAD~1`, `None` when git resolves nothing there. A revision that
+    /// starts with a hyphen is no revision.
+    pub(crate) fn checkout_commit(&self, revision: &str) -> Result<Option<String>, Error> {
+        if revision.is_empty() || revision.starts_with('-') {
+            return Ok(None);
+        }
+        let output = self
+            .checkout_git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{revision}^{{commit}}"))
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        ))
+    }
+
     /// The identity requests and locks are keyed by: shared by every
     /// workspace of one repository.
     pub(crate) fn key(&self) -> String {
@@ -369,6 +457,14 @@ impl Repo {
         for setting in signing.git_overrides() {
             command.arg("-c").arg(setting);
         }
+        // The tagger is the owner. A name or an address in the repository's
+        // config is the session's, so the owner's own git config wins when
+        // it names one.
+        for key in ["user.name", "user.email"] {
+            if let Some(value) = owner_git_setting(key) {
+                command.arg("-c").arg(format!("{key}={value}"));
+            }
+        }
         // Each value is joined to its option, so git reads none of them as
         // an option of its own.
         command
@@ -448,6 +544,149 @@ impl Repo {
         Err(Error::new(
             ErrorKind::Io,
             format!("git push of tag {name} to {url} failed"),
+        ))
+    }
+
+    /// A signed copy of `commit`: the same tree, parents, author, and
+    /// message, with the owner as committer and the owner's signature. The
+    /// copy is written with `git commit-tree` in the transport git, so no
+    /// index, work tree, hook, filter, or config of the repository takes
+    /// part, and the gpg program and key are the owner's. The new object
+    /// lands in the repository's object store with no ref on it. Returns
+    /// what the signing reported, and the id of the copy when it signed.
+    pub(crate) fn signed_copy(
+        &self,
+        commit: &str,
+        signing: &Signing,
+    ) -> Result<(SignOutcome, Option<String>), Error> {
+        let raw = self.cat_commit(commit)?;
+        let source = RawCommit::parse(&raw).map_err(|reason| {
+            Error::new(
+                ErrorKind::Config,
+                format!("commit {}: {reason}", short(commit)),
+            )
+        })?;
+        // The transport's git directory lives as long as this binding.
+        let transport = self.transport()?;
+        let mut command = transport.git();
+        for variable in super::super::IDENTITY_OVERRIDES {
+            command.env_remove(variable);
+        }
+        command
+            .env("GIT_AUTHOR_NAME", &source.author_name)
+            .env("GIT_AUTHOR_EMAIL", &source.author_email)
+            .env("GIT_AUTHOR_DATE", &source.author_date);
+        for setting in signing.git_overrides() {
+            command.arg("-c").arg(setting);
+        }
+        command.args(["commit-tree", &source.tree]);
+        for parent in &source.parents {
+            command.args(["-p", parent]);
+        }
+        command.arg(match &signing.key {
+            Some(key) => format!("-S{key}"),
+            None => "-S".to_string(),
+        });
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            // A git that exits early closes its end; its status says why.
+            let _ = stdin.write_all(source.message.as_bytes());
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        let outcome = classify_sign_output(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stderr),
+        );
+        let copy = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let copy = (outcome == SignOutcome::Signed && !copy.is_empty()).then_some(copy);
+        Ok((outcome, copy))
+    }
+
+    /// Move a branch from `old` to `new` as one compare-and-swap, with no
+    /// hook of the repository.
+    pub(crate) fn move_branch(&self, branch: &str, new: &str, old: &str) -> Result<(), Error> {
+        self.update_ref(&format!("refs/heads/{branch}"), new, Some(old))
+    }
+
+    /// Record what `remote` holds for `branch` now, after a push put it
+    /// there: the next lease starts from this value.
+    pub(crate) fn set_remote_head(
+        &self,
+        remote: &str,
+        branch: &str,
+        commit: &str,
+    ) -> Result<(), Error> {
+        self.update_ref(&format!("refs/remotes/{remote}/{branch}"), commit, None)
+    }
+
+    /// `git update-ref <reference> <new> [<old>]` with no hook of the
+    /// repository.
+    fn update_ref(&self, reference: &str, new: &str, old: Option<&str>) -> Result<(), Error> {
+        let hooks = tempfile::tempdir().map_err(|error| {
+            Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
+        })?;
+        let mut command = self.hookless_git(hooks.path());
+        command.args(["update-ref", reference, new]);
+        if let Some(old) = old {
+            command.arg(old);
+        }
+        let output = command
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "git update-ref {reference} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ))
+    }
+
+    /// `git push <url> <commit>:refs/heads/<branch>` through the transport
+    /// git, under a lease: the push replaces `expected`, the commit the
+    /// remote held at the last fetch, or creates the branch when `expected`
+    /// is `None`. A remote that moved in between refuses it.
+    pub(crate) fn push_branch(
+        &self,
+        url: &str,
+        branch: &str,
+        commit: &str,
+        expected: Option<&str>,
+    ) -> Result<(), Error> {
+        let status = self
+            .transport()?
+            .git()
+            .args([
+                "push",
+                "--no-follow-tags",
+                "--no-signed",
+                "--recurse-submodules=no",
+            ])
+            .arg(format!(
+                "--force-with-lease=refs/heads/{branch}:{}",
+                expected.unwrap_or("")
+            ))
+            .arg(url)
+            .arg(format!("{commit}:refs/heads/{branch}"))
+            .status()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if status.success() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Io,
+            format!("git push of {branch} to {url} failed"),
         ))
     }
 
@@ -615,17 +854,8 @@ impl Repo {
         if known.as_deref() == Some(fetched.as_str()) {
             return Ok(());
         }
-        let hooks =
-            tempfile::tempdir().map_err(|error| format!("cannot make a temp dir: {error}"))?;
-        let output = self
-            .hookless_git(hooks.path())
-            .args(["update-ref", reference, &fetched])
-            .output()
-            .map_err(|error| format!("cannot run git: {error}"))?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
-        }
-        Ok(())
+        self.update_ref(reference, &fetched, None)
+            .map_err(|error| error.to_string())
     }
 
     /// Let jj read the git refs again, so it knows a tag git wrote.
@@ -996,7 +1226,100 @@ impl Transport {
     }
 }
 
+/// The parts of a commit object that a signed copy keeps.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RawCommit {
+    pub tree: String,
+    pub parents: Vec<String>,
+    pub author_name: String,
+    pub author_email: String,
+    /// The author time as the object stores it: seconds and a zone.
+    pub author_date: String,
+    /// Every byte after the blank line that ends the headers.
+    pub message: String,
+}
+
+impl RawCommit {
+    /// Read a commit object. The copy is rebuilt from the fields above, so
+    /// a commit with any other header is refused: the rewrite would drop
+    /// it. A signature header is the one exception, because the copy gets
+    /// a new signature.
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+        let (headers, message) = raw.split_once("\n\n").unwrap_or((raw, ""));
+        let mut tree = None;
+        let mut parents = Vec::new();
+        let mut author = None;
+        let mut in_signature = false;
+        for line in headers.lines() {
+            if line.starts_with(' ') {
+                if in_signature {
+                    continue;
+                }
+                return Err("a header continues in a way the signer does not read".to_string());
+            }
+            in_signature = false;
+            let (name, value) = line.split_once(' ').unwrap_or((line, ""));
+            match name {
+                "tree" => tree = Some(value.to_string()),
+                "parent" => parents.push(value.to_string()),
+                "author" => author = Some(value),
+                "committer" => {}
+                "gpgsig" | "gpgsig-sha256" => in_signature = true,
+                other => {
+                    return Err(format!(
+                        "the header `{other}` would not survive a signed copy"
+                    ));
+                }
+            }
+        }
+        let tree = tree.ok_or("the object names no tree")?;
+        let author = author.ok_or("the object names no author")?;
+        let (open, close) = author
+            .rfind('<')
+            .zip(author.rfind('>'))
+            .filter(|(open, close)| open < close)
+            .ok_or("the author line has no address")?;
+        Ok(Self {
+            tree,
+            parents,
+            author_name: author[..open].trim().to_string(),
+            author_email: author[open + 1..close].to_string(),
+            author_date: author[close + 1..].trim().to_string(),
+            message: message.to_string(),
+        })
+    }
+}
+
 impl Signing {
+    /// The owner's settings for a repository: the user-scope jj config in
+    /// a jj workspace, and the user-scope git config in a plain checkout.
+    /// Neither comes from the repository.
+    pub(crate) fn owner_of(repo: &Repo) -> Result<Self, Error> {
+        if repo.jj {
+            Self::owner(&repo.workspace)
+        } else {
+            Self::owner_from_git()
+        }
+    }
+
+    /// The owner's git settings at the system and user scope, or the tool
+    /// defaults. Only the gpg format is supported, as for jj.
+    fn owner_from_git() -> Result<Self, Error> {
+        let format = owner_git_setting("gpg.format").unwrap_or_else(|| "openpgp".to_string());
+        if format != "openpgp" {
+            return Err(Error::new(
+                ErrorKind::Config,
+                format!("rune sign signs with gpg, and the user-scope gpg.format is {format}"),
+            ));
+        }
+        Ok(Self {
+            program: owner_git_setting("gpg.openpgp.program")
+                .or_else(|| owner_git_setting("gpg.program"))
+                .unwrap_or_else(|| "gpg".to_string()),
+            key: owner_git_setting("user.signingkey"),
+        })
+    }
+
     /// The owner's user-scope settings, or the tool defaults. Only the gpg
     /// backend is supported, because `KEYS` holds gpg fingerprints and the
     /// verification is gpg's.
@@ -1526,6 +1849,19 @@ fn trusted_credential_helpers() -> Vec<String> {
         }
     }
     helpers
+}
+
+/// The value the owner's own git config gives `key`: the user scope first,
+/// then the system scope. The repository's config is never read.
+fn owner_git_setting(key: &str) -> Option<String> {
+    ["--global", "--system"].into_iter().find_map(|scope| {
+        let output = Command::new("git")
+            .args(["config", scope, "--get", key])
+            .output()
+            .ok()?;
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !value.is_empty()).then_some(value)
+    })
 }
 
 /// `git config --get-regexp` lines (`key value`, or `key` alone for an

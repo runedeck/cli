@@ -3069,10 +3069,6 @@ fn a_direct_tag_push_sends_that_one_tag_although_follow_tags_is_set() {
     };
     let fixture = &release.fixture;
     follow_tags_with_an_extra_tag(&release);
-    // The direct command signs through git's own settings.
-    let fake_gpg = fixture.workspace.parent().expect("home").join("fake-gpg");
-    run(git(fixture).args(["config", "gpg.program"]).arg(&fake_gpg));
-    run(git(fixture).args(["config", "user.signingkey", OWNER_FINGERPRINT]));
     rune(fixture)
         .args(["sign", "--tag", "v3.0.0", &release.base])
         .assert()
@@ -3258,4 +3254,395 @@ fn a_tag_ref_moved_after_the_check_does_not_change_what_is_pushed() {
     let checked = outcomes[0]["object"].as_str().expect("object").to_string();
     assert_ne!(checked, unchecked);
     assert_eq!(tag_in(&release.remote, "v1.2.3"), Some(checked));
+}
+
+/// A script that records its own path in `ran` and fails: a program that
+/// the repository's config names, which must never run for the owner.
+fn recording_script(fixture: &Fixture, name: &str, ran: &Path) -> PathBuf {
+    let script = outside(
+        fixture,
+        name,
+        &format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", ran.display()),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    script
+}
+
+/// The fake gpg as the repository's own gpg program. A signing step that
+/// reads the repository's config needs it to get as far as its next step.
+fn repository_signs_with_the_fake_gpg(fixture: &Fixture) {
+    let fake_gpg = fixture.workspace.parent().expect("home").join("fake-gpg");
+    run(git(fixture).args(["config", "gpg.program"]).arg(&fake_gpg));
+    run(git(fixture).args(["config", "user.signingkey", OWNER_FINGERPRINT]));
+}
+
+/// `rune sign --tag <TAG> <COMMIT>` on the base commit.
+fn direct_tag(release: &Release, name: &str) -> Command {
+    let mut command = rune(&release.fixture);
+    command.args(["sign", "--tag", name, &release.base]);
+    command
+}
+
+/// The direct tag command reaches the remote as the queue does. A program
+/// that the repository's config names for either side of the connection
+/// never runs.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_runs_no_transport_program_of_the_repository() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    repository_signs_with_the_fake_gpg(fixture);
+    let ran = fixture.workspace.parent().expect("home").join("ran-direct");
+    let upload = recording_script(fixture, "evil-upload-pack", &ran);
+    let receive = recording_script(fixture, "evil-receive-pack", &ran);
+    run(git(fixture)
+        .args(["config", "remote.origin.uploadpack"])
+        .arg(&upload));
+    run(git(fixture)
+        .args(["config", "remote.origin.receivepack"])
+        .arg(&receive));
+    direct_tag(&release, "v3.0.0")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "signed tag v3.0.0 pushed to origin",
+        ));
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    assert!(tag_in(&release.remote, "v3.0.0").is_some());
+}
+
+/// The direct tag command signs with the owner's gpg program and key, as
+/// the queue does. A gpg program that the repository's config names never
+/// runs.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_runs_no_gpg_program_of_the_repository() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    let ran = fixture.workspace.parent().expect("home").join("ran-direct");
+    let evil = recording_script(fixture, "evil-gpg", &ran);
+    run(git(fixture).args(["config", "gpg.program"]).arg(&evil));
+    run(git(fixture)
+        .args(["config", "gpg.openpgp.program"])
+        .arg(&evil));
+    run(git(fixture).args(["config", "user.signingkey", "0000000000000000"]));
+    run(git(fixture).args(["config", "user.name", "Session Name"]));
+    let log = outside(fixture, "tag-gpg.log", "");
+    direct_tag(&release, "v3.0.0")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .success();
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    // The tagger is the owner, whatever name the repository's config holds.
+    let object = local_tag(fixture, "v3.0.0").expect("the tag exists");
+    let body = run(git(fixture).args(["cat-file", "tag", &object]));
+    assert!(
+        body.contains("\ntagger Owner Test <owner@example.com> "),
+        "{body}"
+    );
+    assert!(
+        fs::read_to_string(&log)
+            .expect("log")
+            .contains(&format!("-bsau {OWNER_FINGERPRINT}")),
+        "the owner's key signed, not the repository's"
+    );
+    assert!(tag_in(&release.remote, "v3.0.0").is_some());
+}
+
+/// The direct tag command runs no hook that the repository installs.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_runs_no_hook_of_the_repository() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    repository_signs_with_the_fake_gpg(fixture);
+    let home = fixture.workspace.parent().expect("home");
+    let ran = home.join("ran-direct");
+    let hooks = home.join("evil-hooks");
+    fs::create_dir_all(&hooks).expect("hooks");
+    for hook in ["reference-transaction", "pre-push"] {
+        let script = recording_script(fixture, hook, &ran);
+        fs::rename(&script, hooks.join(hook)).expect("hook");
+    }
+    run(git(fixture).args(["config", "core.hooksPath"]).arg(&hooks));
+    direct_tag(&release, "v3.0.0").assert().success();
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    assert!(tag_in(&release.remote, "v3.0.0").is_some());
+}
+
+/// The direct tag command pushes the tag object that it verified, by its
+/// id. Another session moves the ref during the check, and the remote
+/// still receives the checked object.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_pushes_the_object_it_verified() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    repository_signs_with_the_fake_gpg(fixture);
+    run(git(fixture).args([
+        "-c",
+        "tag.gpgSign=false",
+        "tag",
+        "--annotate",
+        "--message",
+        "unchecked",
+        "scratch",
+        &release.base,
+    ]));
+    let unchecked = local_tag(fixture, "scratch").expect("scratch tag");
+    run(git(fixture).args(["update-ref", "-d", "refs/tags/scratch"]));
+    let hook = outside(
+        fixture,
+        "after-verify.sh",
+        &format!(
+            "git --git-dir '{}' update-ref refs/tags/v3.0.0 {unchecked}\n",
+            fixture.workspace.join(".git").display()
+        ),
+    );
+    direct_tag(&release, "v3.0.0")
+        .env("FAKE_GPG_AFTER_VERIFY", &hook)
+        .assert()
+        .success();
+    assert!(!hook.exists(), "the ref moved during the check");
+    let pushed = tag_in(&release.remote, "v3.0.0").expect("the remote has the tag");
+    assert_ne!(pushed, unchecked);
+    let body = run(git(fixture).args(["cat-file", "tag", &pushed]));
+    assert!(body.contains("-----BEGIN PGP SIGNATURE-----"), "{body}");
+}
+
+/// The direct tag command checks the signature against `KEYS`, as the
+/// queue does. A tag from a key outside `KEYS` is removed and not pushed.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_direct_tag_from_a_key_outside_keys_is_removed_and_not_pushed() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    repository_signs_with_the_fake_gpg(fixture);
+    direct_tag(&release, "v3.0.0")
+        .env("FAKE_GPG_KEY", "0000000000000000")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not in KEYS"));
+    assert_eq!(local_tag(fixture, "v3.0.0"), None);
+    assert_eq!(tag_in(&release.remote, "v3.0.0"), None);
+}
+
+/// A plain git checkout, with no jj: a `feature` branch one commit above
+/// `main`, both on a bare `origin`, and the owner's git settings in the
+/// user-scope config, which is where `--amend` reads them.
+fn plain_checkout() -> Option<Fixture> {
+    if !tool_present("git") {
+        return None;
+    }
+    let home = TempDir::new().expect("tempdir");
+    let fake_gpg = home.path().join("fake-gpg");
+    fs::write(&fake_gpg, FAKE_GPG).expect("fake gpg");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let scratch_home = home.path().join("home");
+    let gnupg = home.path().join("gnupg");
+    let xdg_config = home.path().join("xdg-config");
+    for folder in [&scratch_home, &gnupg, &xdg_config] {
+        fs::create_dir_all(folder).expect("folder");
+    }
+    let git_config = scratch_home.join("gitconfig");
+    fs::write(
+        &git_config,
+        format!(
+            "[user]\n\tname = Owner Test\n\temail = owner@example.com\n\tsigningkey = {OWNER_FINGERPRINT}\n[gpg]\n\tprogram = {}\n[init]\n\tdefaultBranch = main\n",
+            fake_gpg.display()
+        ),
+    )
+    .expect("git config");
+    let workspace = home.path().join("repo");
+    let fixture = Fixture {
+        state: home.path().join("state"),
+        fail_once: home.path().join("fail-once"),
+        before_sign: home.path().join("before-sign.sh"),
+        home: scratch_home,
+        git_config,
+        gnupg,
+        xdg_config,
+        workspace: workspace.clone(),
+        _home: home,
+    };
+    fs::write(&fixture.fail_once, "").expect("flag file");
+    let remote = workspace.parent().expect("home").join("origin.git");
+    let mut init = Process::new("git");
+    init.args(["init", "--quiet"]).arg(&workspace);
+    isolate(&mut init, &fixture);
+    run(&mut init);
+    let mut bare = Process::new("git");
+    bare.args(["init", "--bare", "--quiet"]).arg(&remote);
+    isolate(&mut bare, &fixture);
+    run(&mut bare);
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("KEYS"),
+        workspace.join("KEYS"),
+    )
+    .expect("KEYS");
+    run(git(&fixture).args(["add", "KEYS"]));
+    run(git(&fixture).args(["commit", "--quiet", "-m", "feat: base"]));
+    run(git(&fixture).args(["remote", "add", "origin"]).arg(&remote));
+    run(git(&fixture).args(["push", "--quiet", "origin", "main"]));
+    run(git(&fixture).args(["switch", "--quiet", "-c", "feature"]));
+    fs::write(workspace.join("work.txt"), "work\n").expect("file");
+    run(git(&fixture).args(["add", "work.txt"]));
+    run(git(&fixture)
+        .env("GIT_AUTHOR_NAME", "Model One")
+        .env("GIT_AUTHOR_EMAIL", "model-one@example.com")
+        .args(["commit", "--quiet", "-m", "feat: work\n\nA body line."]));
+    run(git(&fixture).args(["push", "--quiet", "origin", "feature"]));
+    Some(fixture)
+}
+
+/// The commit a branch names in the bare `origin` of a plain checkout.
+fn origin_branch(fixture: &Fixture, branch: &str) -> String {
+    let remote = fixture.workspace.parent().expect("home").join("origin.git");
+    let mut command = Process::new("git");
+    command
+        .arg("--git-dir")
+        .arg(&remote)
+        .args(["rev-parse", &format!("refs/heads/{branch}")]);
+    run(&mut command)
+}
+
+/// `rune sign --amend` signs the head of the branch with the owner's gpg
+/// program and key, and pushes it under a lease. The repository's config
+/// names a gpg program, hooks, and a program for the remote side of the
+/// push. None of them runs.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn amend_signs_the_head_with_no_program_of_the_repository() {
+    let Some(fixture) = plain_checkout() else {
+        eprintln!("skipped: git is not installed");
+        return;
+    };
+    let before = run(git(&fixture).args(["rev-parse", "HEAD"]));
+    let home = fixture.workspace.parent().expect("home");
+    let ran = home.join("ran-amend");
+    let evil_gpg = recording_script(&fixture, "evil-gpg", &ran);
+    let receive = recording_script(&fixture, "evil-receive-pack", &ran);
+    let hooks = home.join("evil-hooks");
+    fs::create_dir_all(&hooks).expect("hooks");
+    for hook in [
+        "pre-commit",
+        "commit-msg",
+        "post-commit",
+        "reference-transaction",
+        "pre-push",
+    ] {
+        let script = recording_script(&fixture, hook, &ran);
+        fs::rename(&script, hooks.join(hook)).expect("hook");
+    }
+    run(git(&fixture).args(["config", "gpg.program"]).arg(&evil_gpg));
+    run(git(&fixture).args(["config", "core.hooksPath"]).arg(&hooks));
+    run(git(&fixture)
+        .args(["config", "remote.origin.receivepack"])
+        .arg(&receive));
+    run(git(&fixture).args(["config", "user.name", "Session Name"]));
+
+    rune(&fixture)
+        .args(["sign", "--amend"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(" goes to origin "))
+        .stdout(predicate::str::contains("re-signed feature @ "));
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    let after = run(git(&fixture).args(["rev-parse", "HEAD"]));
+    assert_ne!(after, before);
+    assert_eq!(
+        run(git(&fixture).args(["symbolic-ref", "--short", "HEAD"])),
+        "feature"
+    );
+    let object = run(git(&fixture).args(["cat-file", "commit", &after]));
+    assert!(object.contains("\ngpgsig "), "{object}");
+    assert!(
+        object.contains("\nauthor Model One <model-one@example.com> "),
+        "{object}"
+    );
+    assert!(
+        object.contains("\ncommitter Owner Test <owner@example.com> "),
+        "{object}"
+    );
+    // `run` trims the newline that ends the message.
+    assert!(
+        object.ends_with("\n\nfeat: work\n\nA body line."),
+        "{object}"
+    );
+    // The same tree and the same parent: the rewrite changes no content.
+    for part in ["^{tree}", "^"] {
+        assert_eq!(
+            run(git(&fixture).args(["rev-parse", &format!("{after}{part}")])),
+            run(git(&fixture).args(["rev-parse", &format!("{before}{part}")]))
+        );
+    }
+    assert_eq!(origin_branch(&fixture, "feature"), after);
+    assert_eq!(
+        run(git(&fixture).args(["status", "--porcelain", "--untracked-files=no"])),
+        ""
+    );
+}
+
+/// `rune sign --amend` checks the new signature against `KEYS` before it
+/// moves the branch. A signature from another key changes nothing.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn amend_with_a_key_outside_keys_changes_nothing() {
+    let Some(fixture) = plain_checkout() else {
+        eprintln!("skipped: git is not installed");
+        return;
+    };
+    let before = run(git(&fixture).args(["rev-parse", "HEAD"]));
+    rune(&fixture)
+        .args(["sign", "--amend"])
+        .env("FAKE_GPG_KEY", "0000000000000000")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not in KEYS"));
+    assert_eq!(run(git(&fixture).args(["rev-parse", "HEAD"])), before);
+    assert_eq!(origin_branch(&fixture, "feature"), before);
 }

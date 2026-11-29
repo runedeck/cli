@@ -10,6 +10,7 @@
 - [x] 1.6 `--tag` on `rune sign show` and `rune sign drop`, and tag requests in `--prune`
 - [x] 1.7 Kind `retired` for an `open` or `merge` record that an earlier version wrote
 - [x] 1.8 The help text, the bare help rows and their fixture, and `CHANGELOG.md`
+- [x] 1.9 `rune sign --tag` through the queue's sign, verify, and push functions, and `rune sign --amend` as a signed copy written in the transport git
 
 ## 2. Verification
 
