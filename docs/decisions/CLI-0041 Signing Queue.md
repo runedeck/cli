@@ -10,7 +10,7 @@ tags:
     - jj
 status: proposed
 created: 2026-09-15
-updated: 2026-09-19
+updated: 2026-11-29
 author: "@N4M3Z"
 project: rune-cli
 related:
@@ -114,3 +114,7 @@ publication the hook already validated, which DECK-0013 exists to prevent.
 - 2026-09-19: CLI-0042 gives `rune sign submit` the merge-seal admission against the controller's ledger. `queue`
   and `submit` are no longer one command under two names: `queue <bookmark>` keeps the in-place signing this record
   describes, and `submit <bookmark>` records a `merge` request.
+- 2026-11-29: The owner's key signs releases only. `rune sign submit`, `open`, and `adopt` are removed with the `open`
+  and `merge` kinds, and the queue stays. `rune sign queue --tag <TAG> <COMMIT> --receipt <FILE>` records a `tag`
+  request. The owner signs the annotated tag at `rune sign next`, and the queue verifies it against `KEYS` and pushes
+  it. A tag is the one request the queue pushes. The change is `queue-signs-release-tags`.

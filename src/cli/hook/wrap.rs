@@ -523,7 +523,12 @@ pub(crate) fn session_key(harness: Harness, session_id: Option<&str>) -> String 
     hasher.update(b"\0");
     hasher.update(id.as_bytes());
     let digest = hasher.finalize();
-    format!("{harness}-{}", crate::cli::sign::seal::hex(&digest[..8]))
+    let mut key = format!("{harness}-");
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
 }
 
 /// The nearest ancestor of `cwd` that holds a `.jj/` directory: the jj

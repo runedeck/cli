@@ -6,7 +6,8 @@ use super::repo::{
 use super::repo::{helper_applies, helper_settings};
 use super::shim;
 use super::store::{
-    Identity, Kind, RangeRequest, Receipt, Request, Status, Store, claim_is_dead, split_holder,
+    Identity, Kind, RangeRequest, Receipt, Request, Status, Store, Subject, claim_is_dead,
+    split_holder,
 };
 use super::{
     Live, State, derive, exit_status, head_matches, identities_match, names_commit,
@@ -39,9 +40,8 @@ fn request(id: &str, repository: &str, at: &str) -> Request {
         requested_at: at.to_string(),
         status: Status::Queued,
         kind: Kind::Head,
-        open: None,
-        coverage: None,
         range: None,
+        tag: None,
         signed_commit: None,
         claim: None,
         failure: None,
@@ -342,7 +342,7 @@ fn a_record_written_before_the_ceremony_reads_as_a_head_request() {
     }"#;
     let request: Request = serde_json::from_str(record).expect("old record parses");
     assert_eq!(request.kind, Kind::Head);
-    assert!(request.open.is_none() && request.coverage.is_none());
+    assert_eq!(request.subject(), Subject::Bookmark("change/one"));
     assert_eq!(
         request.receipt.as_ref().map(|r| r.path.as_str()),
         Some("r.log")
@@ -359,46 +359,145 @@ fn a_record_written_before_the_ceremony_reads_as_a_head_request() {
     );
 }
 
+/// A queue directory written by an earlier version may hold `open` and
+/// `merge` requests. Each one reads as a record of a retired kind, lists as
+/// stale, and prunes, so the owner's queue stays readable.
 #[test]
-fn the_ledger_is_the_controller_apps_newest_ledger_check_run_and_no_other_app_counts() {
-    use super::gh::{App, CheckRun, Output, newest_ledger_line};
-    let sha = "25d45bbb35a811f68ebce7a00910790aeef3e77c";
-    let line = |artifact_id: u64| {
-        Some(format!(
-            "ledger: {{\"artifact_id\":{artifact_id},\"digest\":\"{}\",\"generation\":1,\"pull_request\":7,\"reviewed_sha\":\"{sha}\"}}\nmore text",
-            "ab".repeat(32)
-        ))
+fn a_record_of_a_removed_seal_kind_reads_as_retired_and_derives_stale() {
+    for kind in ["open", "merge"] {
+        let record = format!(
+            r#"{{
+            "id": "one", "repository": "repo", "workspace": "/nowhere", "bookmark": "change/one",
+            "head": {{"change_id": "c", "commit_id": "k", "tree_id": "t", "author": "M <m@example.com>",
+                     "description": "feat: x", "parents": []}},
+            "requested_at": "2026-09-15T10:00:00Z", "status": "queued", "kind": "{kind}",
+            "open": {{"repo": "acme/widgets", "base": "main", "pull_request": 7, "body": "text"}},
+            "coverage": {{"repo": "acme/widgets", "pull_request": 7, "base": "main",
+                         "reviewed_sha": "k", "generation": 1, "verdict": "clean",
+                         "lanes": {{}}, "threads": []}}
+        }}"#
+        );
+        let request: Request = serde_json::from_str(&record).expect("old record parses");
+        assert_eq!(request.kind, Kind::Retired, "{kind}");
+        assert_eq!(request.subject(), Subject::Bookmark("change/one"));
+        let head = Head {
+            identity: request.head.clone(),
+            signed: false,
+        };
+        assert!(!head_matches(&request, &head), "{kind}");
+        assert_eq!(
+            derive(&live(request, None), &[]).expect("derive"),
+            State::Stale,
+            "{kind}"
+        );
+    }
+}
+
+fn tag_request(name: &str) -> Request {
+    let mut request = request("1", "acme/widgets", "2026-09-15T10:00:00Z");
+    request.kind = Kind::Tag;
+    request.bookmark = String::new();
+    request.tag = Some(name.to_string());
+    request
+}
+
+#[test]
+fn a_tag_request_names_its_tag_and_writes_no_bookmark() {
+    let request = tag_request("v1.2.3");
+    assert_eq!(request.subject(), Subject::Tag("v1.2.3"));
+    assert_eq!(request.subject().to_string(), "tag v1.2.3");
+    assert_ne!(request.subject(), Subject::Bookmark("v1.2.3"));
+    let written = serde_json::to_string(&request).expect("the record writes");
+    assert!(written.contains("\"kind\":\"tag\""), "{written}");
+    assert!(written.contains("\"tag\":\"v1.2.3\""), "{written}");
+    assert!(!written.contains("\"bookmark\""), "{written}");
+    let read: Request = serde_json::from_str(&written).expect("the record reads");
+    assert_eq!(read, request);
+}
+
+/// The fixture repository of `live` does not exist, so no tag exists there:
+/// the state comes from the commit and the record alone.
+#[test]
+fn a_tag_request_is_current_while_its_commit_is_there_and_stale_once_it_is_gone() {
+    let request = tag_request("v1.2.3");
+    let commit = Head {
+        identity: request.head.clone(),
+        signed: false,
     };
-    let run = |id: u64, name: &str, slug: Option<&str>, text: Option<String>| CheckRun {
-        id,
-        name: name.to_string(),
-        app: slug.map(|slug| App {
-            slug: slug.to_string(),
-        }),
-        output: Output { text },
+    assert!(head_matches(&request, &commit));
+    assert_eq!(
+        derive(&live(request.clone(), Some(commit.clone())), &[]).expect("derive"),
+        State::Current
+    );
+    assert_eq!(
+        derive(&live(request.clone(), None), &[]).expect("derive"),
+        State::Stale,
+        "no branch holds the commit"
+    );
+    // A signed commit does not make a tag request unverified: the request
+    // signs a tag object, never the commit.
+    let signed_commit = Head {
+        identity: request.head.clone(),
+        signed: true,
     };
-    let older = run(5, "ledger", Some("runeseer"), line(1));
-    let newer = run(8, "ledger", Some("runeseer"), line(2));
-    let forged = run(9, "ledger", Some("someone-else"), line(3));
-    let other_name = run(10, "quality", Some("runeseer"), line(4));
-    let no_app = run(11, "ledger", None, line(5));
-    let prose = run(
-        12,
-        "ledger",
-        Some("runeseer"),
-        Some("the ledger is elsewhere".to_string()),
-    );
-    let runs = vec![older.clone(), newer.clone(), forged, other_name, no_app];
     assert_eq!(
-        newest_ledger_line(runs.into_iter()).map(|line| line.artifact_id),
-        Some(2)
+        derive(&live(request.clone(), Some(signed_commit)), &[]).expect("derive"),
+        State::Current
     );
-    // A newer controller run whose text is not a line yields nothing: the
-    // reader never falls back to an older run.
-    assert_eq!(newest_ledger_line(vec![older, prose].into_iter()), None);
+    // A signed request whose tag is no longer there lists as moved.
+    let mut signed = request.clone();
+    signed.status = Status::Signed;
+    signed.signed_commit = Some("tag-object".to_string());
     assert_eq!(
-        newest_ledger_line(vec![run(9, "ledger", Some("someone-else"), line(3))].into_iter()),
-        None
+        derive(&live(signed, Some(commit.clone())), &[]).expect("derive"),
+        State::Moved
+    );
+    let mut failed = request;
+    failed.status = Status::Failed;
+    assert_eq!(
+        derive(&live(failed, Some(commit)), &[]).expect("derive"),
+        State::Failed
+    );
+}
+
+/// A tag request rewrites no commit, so a head request above the tagged
+/// commit does not wait for it.
+#[test]
+fn a_tag_request_blocks_no_head_request() {
+    let Some((_dir, repo, [a, b, _c, _m])) = merge_repository() else {
+        eprintln!("skipped: git is not installed");
+        return;
+    };
+    let repo = Rc::new(repo);
+    let entry = |request: Request, commit: &str| Live {
+        head: Some(repo.head_at(commit).expect("head")),
+        request,
+        repo: Some(Rc::clone(&repo)),
+    };
+    let key = repo.key();
+    let mut base = request("1", &key, "2026-09-15T10:00:00Z");
+    base.head = repo.head_at(&a).expect("head").identity;
+    let mut top = request("2", &key, "2026-09-15T10:00:01Z");
+    top.head = repo.head_at(&b).expect("head").identity;
+
+    let others = [entry(base.clone(), &a), entry(top.clone(), &b)];
+    assert_eq!(
+        derive(&entry(top.clone(), &b), &others).expect("derive"),
+        State::Blocked,
+        "a queued head request on an ancestor blocks"
+    );
+    let mut tag = base;
+    tag.kind = Kind::Tag;
+    tag.bookmark = String::new();
+    tag.tag = Some("v1.2.3".to_string());
+    let others = [entry(tag.clone(), &a), entry(top.clone(), &b)];
+    assert_eq!(
+        derive(&entry(top, &b), &others).expect("derive"),
+        State::Current
+    );
+    assert_eq!(
+        derive(&entry(tag, &a), &others).expect("derive"),
+        State::Current
     );
 }
 
@@ -761,14 +860,14 @@ fn the_range_view_shows_control_and_format_characters_as_escapes() {
 }
 
 #[test]
-fn a_seal_rewritten_under_a_new_id_keeps_its_identity_and_a_moved_one_does_not() {
-    let sealed = identity("cseal", "kseal", &["c1", "cmain"]);
-    let mut rewritten = sealed.clone();
-    rewritten.commit_id = "kseal-rewritten".to_string();
-    assert!(identities_match(&sealed, &rewritten));
+fn a_head_rewritten_under_a_new_id_keeps_its_identity_and_a_moved_one_does_not() {
+    let recorded = identity("chead", "khead", &["c1", "cmain"]);
+    let mut rewritten = recorded.clone();
+    rewritten.commit_id = "khead-rewritten".to_string();
+    assert!(identities_match(&recorded, &rewritten));
     let mut moved = rewritten;
     moved.change_id = "cnext".to_string();
-    assert!(!identities_match(&sealed, &moved));
+    assert!(!identities_match(&recorded, &moved));
 }
 
 #[test]

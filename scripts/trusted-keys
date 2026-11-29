@@ -54,8 +54,7 @@ import_pinned() {
     if ! "$gpg_program" --homedir "$scratch" --batch --quiet --no-autostart --import >/dev/null 2>&1; then
         command rm -rf "$scratch"; return 1
     fi
-    # The same listing form verify-seal uses: every primary and subkey
-    # fingerprint, colon-delimited.
+    # Every primary and subkey fingerprint, colon-delimited.
     listing=$("$gpg_program" --homedir "$scratch" --batch --no-autostart --with-colons --with-subkey-fingerprint --fingerprint 2>/dev/null \
         | awk -F: '$1 == "fpr" { print $10 }')
     if ! printf '%s\n' "$listing" | grep -Fxq "$pin"; then

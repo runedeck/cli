@@ -48,8 +48,7 @@ jobs:
     # draft or ready, on open and reopen, on a body edit (ledger rebuild
     # only), on the ready flip, and on the owner's review:runeseer label.
     # The green draft starts the funnel: the paid round runs before the
-    # owner's first key touch, and the open-seal then attests a reviewed
-    # head. Fork pull requests reach the controller through a label only. Its triage stands the paid lane
+    # pull request is marked ready. Fork pull requests reach the controller through a label only. Its triage stands the paid lane
     # down before any spend. skip:runeseer is checked here as well, so the
     # lane is never invoked and no runner is spent standing it down. The
     # mirror then records the skipped lane.

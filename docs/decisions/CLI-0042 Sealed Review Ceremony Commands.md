@@ -10,7 +10,7 @@ tags:
     - jj
 status: proposed
 created: 2026-09-19
-updated: 2026-09-19
+updated: 2026-11-29
 author: "@N4M3Z"
 project: rune-cli
 related:
@@ -144,3 +144,10 @@ can seal, which is the authority the ceremony keeps with the owner.
   verifier on the forge, not locally.
 - The verifier without `--pull-request` fails one head under two bases for both pull requests. The workflow passes
   the number.
+
+## Audit
+
+- 2026-11-29: The owner's key signs releases only, so no open-seal and no merge-seal exist. `rune sign open`,
+  `submit`, `adopt`, and `--verify --seal` with `--pull-request` and `--keys-ref` are removed, and `rune sign` alone
+  writes no seal commit. This record stays as history. The signing queue of CLI-0041 stays and takes release tags.
+  The change is `queue-signs-release-tags`.

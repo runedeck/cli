@@ -970,20 +970,23 @@ enum Command {
         format: Option<String>,
     },
 
-    /// Seal the branch with an owner-signed empty commit, sign and verify tags,
-    /// or work the signing queue
-    #[command(args_conflicts_with_subcommands = true)]
+    /// Sign a release tag with the owner's key, verify a signature against
+    /// KEYS, or work the signing queue
+    ///
+    /// The owner's key signs releases. `rune sign` needs a flag or a queue
+    /// step: alone, it prints this help and signs nothing.
+    #[command(args_conflicts_with_subcommands = true, arg_required_else_help = true)]
     Sign {
-        /// Queue subcommands: `queue`, `submit`, `next`, `all`, `show`, `drop`.
+        /// Queue steps: `queue`, `next`, `all`, `show`, `drop`.
         #[command(subcommand)]
         action: Option<SignAction>,
 
-        /// Rewrite the head commit with the owner's signature instead of
-        /// sealing on top; the SHA changes and the push takes a lease.
+        /// Rewrite the head commit with the owner's signature; the SHA
+        /// changes and the push takes a lease.
         #[arg(long, conflicts_with_all = ["tag", "verify"])]
         amend: bool,
 
-        /// Create, verify, and push an owner-signed annotated tag instead of a seal.
+        /// Create, verify, and push an owner-signed annotated tag.
         #[arg(long, value_name = "TAG")]
         tag: Option<String>,
 
@@ -991,7 +994,7 @@ enum Command {
         #[arg(value_name = "COMMIT", requires = "tag")]
         commit: Option<String>,
 
-        /// Verify a seal or tag signature against the repository's KEYS file.
+        /// Verify a tag or commit signature against the repository's KEYS file.
         #[arg(
             long,
             value_name = "REF",
@@ -1000,32 +1003,6 @@ enum Command {
             conflicts_with = "tag"
         )]
         verify: Option<String>,
-
-        /// With --verify: check the ceremony seals beneath REF instead of one
-        /// signature. An open-seal between the base and REF must be signed by
-        /// a KEYS key, bind this repository and the pull request under check,
-        /// whose body carries the seal's nonce and whose head is REF. A
-        /// merge-seal at REF must be an empty child of the reviewed commit it
-        /// names. Exit 0 when every check holds, 1 otherwise.
-        #[arg(
-            long,
-            value_name = "REF",
-            num_args = 0..=1,
-            default_missing_value = "HEAD",
-            requires = "verify"
-        )]
-        seal: Option<String>,
-
-        /// With --seal: the pull request under check. Without it, exactly one
-        /// open pull request must have REF as its head.
-        #[arg(long, value_name = "NUMBER", requires = "seal")]
-        pull_request: Option<u64>,
-
-        /// With --seal: the ref KEYS is read from. Defaults to the protected
-        /// branch as origin has it (`refs/remotes/origin/main`, `master`, or
-        /// `trunk`). Never the working tree.
-        #[arg(long, value_name = "REF", requires = "seal")]
-        keys_ref: Option<String>,
     },
 
     /// Manage the watchlist of rune and deployment locations to monitor
@@ -1234,19 +1211,36 @@ enum SpecAction {
 
 #[derive(Subcommand)]
 enum SignAction {
-    /// List the signing queue, or queue a bookmark's head for the owner's key
+    /// List the signing queue, or queue a head, a range, or a release tag
+    /// for the owner's key
     ///
     /// The queue is one ledger for every repository: `$XDG_STATE_HOME/rune/sign-queue`,
     /// by default `~/.local/state/rune/sign-queue`. `RUNE_STATE_DIR` replaces the
     /// `rune` directory; the session and the owner must read the same one.
+    ///
+    /// `queue <BOOKMARK> --receipt <FILE>` queues the bookmark's head, and with
+    /// `--range` every commit a direct push of it adds. `queue --tag <TAG>
+    /// <COMMIT> --receipt <FILE>` queues a release tag on the commit.
     Queue {
-        /// Bookmark whose head a session validated. Omit to list the queue.
-        bookmark: Option<String>,
+        /// Bookmark whose head a session validated. With --tag, the commit
+        /// the tag goes on: a commit id or a bookmark. Omit to list the queue.
+        #[arg(value_name = "BOOKMARK|COMMIT")]
+        target: Option<String>,
+        /// Queue a release tag of this name on COMMIT. At `rune sign next` the
+        /// owner's key signs the annotated tag, and the tag is verified against
+        /// KEYS and pushed to origin. The receipt names the commit.
+        #[arg(
+            long,
+            value_name = "TAG",
+            requires = "target",
+            conflicts_with_all = ["range", "prune"]
+        )]
+        tag: Option<String>,
         /// The check receipt: a log whose last line is `exit=0` or `<stage>-exit=0`
-        /// and which names the head's commit id.
+        /// and which names the commit id of the head, or of the commit to tag.
         #[arg(long, value_name = "FILE")]
         receipt: Option<QueuePathBuf>,
-        /// Workspace of the bookmark. Defaults to the enclosing jj workspace.
+        /// Workspace of the bookmark or commit. Defaults to the enclosing jj workspace.
         #[arg(long, value_name = "DIR")]
         repo: Option<QueuePathBuf>,
         /// Remove stale, signed, moved, and failed requests.
@@ -1255,65 +1249,24 @@ enum SignAction {
         /// Queue every commit a direct push of the head adds: the commits
         /// above the protected branch as origin has it, signed in one run.
         /// The receipt names the head.
-        #[arg(long, requires = "bookmark", conflicts_with = "prune")]
+        #[arg(long, requires = "target", conflicts_with = "prune")]
         range: bool,
-    },
-    /// Queue a reviewed head for the merge-seal
-    ///
-    /// Refused unless the ledger the controller published on the pull request
-    /// clears the head at its current generation: a clean verdict or
-    /// `free-lanes-only` with a reason, every lane terminal, no open or
-    /// owner thread, every required check green, and the receipt present.
-    Submit {
-        bookmark: String,
-        /// The check receipt, as for `queue`.
-        #[arg(long, value_name = "FILE")]
-        receipt: Option<QueuePathBuf>,
-        #[arg(long, value_name = "DIR")]
-        repo: Option<QueuePathBuf>,
-    },
-    /// Put the owner's name on a draft pull request with an open-seal
-    ///
-    /// Refused unless the bookmark is a session branch with a draft pull
-    /// request at its head and a body that passes `schemas/PULL_REQUEST.mdschema`.
-    /// Shows the branch, base, diff stat, and body, then signs the seal,
-    /// pushes with the guarded push, flips the draft, and writes the nonce
-    /// into the body. With `--queue` the request waits for `rune sign next`.
-    Open {
-        bookmark: String,
-        /// The body when the bookmark names no `docs/changes/<id>/pull-request.md`.
-        #[arg(long, value_name = "FILE")]
-        body_file: Option<QueuePathBuf>,
-        /// Record the request for the owner instead of signing now.
-        #[arg(long)]
-        queue: bool,
-        /// The repository to open from: any path inside the workspace that
-        /// holds the bookmark (a jj workspace under `.workspaces/` works).
-        /// Defaults to the current directory. The body is read from the
-        /// bookmark's own tree, so the workspace need not be on that branch.
-        #[arg(long, value_name = "DIR")]
-        repo: Option<QueuePathBuf>,
-    },
-    /// Admit an outside pull request onto an owner branch (owner-only)
-    ///
-    /// Fetches the pull request head, puts it on `adopt/<number>`, pushes,
-    /// waits for the app's draft, and runs the open flow on it.
-    Adopt {
-        #[arg(value_name = "NUMBER")]
-        number: u64,
-        #[arg(long, value_name = "DIR")]
-        repo: Option<QueuePathBuf>,
     },
     /// Sign the first current request, base first (the owner, at the key)
     ///
     /// Reads the ledger `queue` lists and names it when nothing is waiting, so an
-    /// empty queue and a different `RUNE_STATE_DIR` are told apart.
+    /// empty queue and a different `RUNE_STATE_DIR` are told apart. A signed
+    /// head or range is left for the owner to push. A signed tag is verified
+    /// against KEYS and pushed to origin.
     Next,
     /// Sign every current request in stack order, stopping at the first failure
     All,
     /// Show one request and its state
     Show {
         bookmark: Option<String>,
+        /// Select the request for this release tag instead of a bookmark.
+        #[arg(long, value_name = "TAG", conflicts_with_all = ["bookmark", "id"])]
+        tag: Option<String>,
         /// Select by request id instead of bookmark.
         #[arg(long, value_name = "REQUEST")]
         id: Option<String>,
@@ -1323,6 +1276,10 @@ enum SignAction {
     /// Withdraw a request that no signer holds
     Drop {
         bookmark: Option<String>,
+        /// Select the request for this release tag instead of a bookmark.
+        #[arg(long, value_name = "TAG", conflicts_with_all = ["bookmark", "id"])]
+        tag: Option<String>,
+        /// Select by request id instead of bookmark.
         #[arg(long, value_name = "REQUEST")]
         id: Option<String>,
         #[arg(long, value_name = "DIR")]
@@ -2574,21 +2531,12 @@ pub fn run() -> i32 {
             tag,
             commit,
             verify,
-            seal,
-            pull_request,
-            keys_ref,
         } => {
             return exit_code(
                 match action {
-                    None => sign::execute(
-                        amend,
-                        tag.as_deref(),
-                        commit.as_deref(),
-                        verify.as_deref(),
-                        seal.as_deref(),
-                        pull_request,
-                        keys_ref.as_deref(),
-                    ),
+                    None => {
+                        sign::execute(amend, tag.as_deref(), commit.as_deref(), verify.as_deref())
+                    }
                     Some(action) => sign::run_queue(action, args.json),
                 },
                 args.json,
@@ -3115,32 +3063,20 @@ fn deck_help(help: &mut String) {
     help_command(
         help,
         "sign",
-        "[--amend | --tag <TAG> | --verify [REF] [--seal]]",
-        "Seal the branch, sign tags, verify against KEYS",
+        "--tag <TAG> [COMMIT] | --verify [REF] | --amend",
+        "Sign a release tag, verify against KEYS",
     );
     help_command(
         help,
         "sign queue",
-        "[<BOOKMARK> --receipt <FILE>] [--prune]",
-        "Queue a validated head for the key, or list the queue",
-    );
-    help_command(
-        help,
-        "sign open",
-        "<BOOKMARK> [--body-file <FILE>] [--queue]",
-        "Open-seal a draft pull request into the owner's name",
-    );
-    help_command(
-        help,
-        "sign submit",
-        "<BOOKMARK> --receipt <FILE>",
-        "Queue a reviewed head for the merge-seal",
+        "[<BOOKMARK> | --tag <TAG> <COMMIT>] --receipt <FILE>",
+        "Queue a head or a release tag for the key, or list the queue",
     );
     help_command(
         help,
         "sign next",
-        "| all | show | drop <BOOKMARK> | adopt <N>",
-        "Sign from the queue base first; inspect, withdraw, adopt",
+        "| all | show | drop [<BOOKMARK> | --tag <TAG>]",
+        "Sign from the queue base first; inspect, withdraw",
     );
     help_command(
         help,

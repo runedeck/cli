@@ -16,6 +16,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [0.2.0]: https://github.com/runedeck/rune/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/runedeck/rune/releases/tag/v0.1.0
 
+## [Unreleased]
+
+### Added
+
+- Add `rune sign queue --tag <TAG> <COMMIT> --receipt <FILE>`, which queues a release tag for the owner's key.
+- Sign a queued tag at `rune sign next` and `rune sign all`, verify it against `KEYS`, and push it to `origin`.
+- Add `--tag <TAG>` to `rune sign show` and `rune sign drop`, which selects a tag request.
+
+### Changed
+
+- Sync the ceremony files to skeleton `2c8fb6c0` through `copier update`: no `owner-seal` check, no signature check on a direct push to `main`, and the newer template files.
+- **Breaking:** Print the help for `rune sign` alone. It wrote a signed seal commit and pushed it.
+
+### Removed
+
+- **Breaking:** Remove `rune sign open`, `submit`, and `adopt`, and the `open` and `merge` request kinds. A pull request needs no seal.
+- **Breaking:** Remove `--seal`, `--pull-request`, and `--keys-ref` from `rune sign --verify`. It still checks one signature against `KEYS`.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

@@ -129,6 +129,115 @@ fn sign_commit_argument_requires_a_tag() {
 }
 
 #[test]
+fn sign_alone_prints_help_and_names_no_action() {
+    let Err(error) = Cli::try_parse_from(["rune", "sign"]) else {
+        panic!("sign with no flag and no queue step should not parse");
+    };
+
+    assert_eq!(
+        error.kind(),
+        clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    assert_eq!(error.exit_code(), 2);
+}
+
+#[test]
+fn sign_refuses_each_removed_seal_form() {
+    let removed: [&[&str]; 9] = [
+        &["open", "change/x"],
+        &["open", "change/x", "--queue"],
+        &["submit", "change/x", "--receipt", "check.log"],
+        &["adopt", "7"],
+        &["--verify", "--seal"],
+        &["--verify", "HEAD", "--seal", "HEAD"],
+        &["--verify", "--seal", "--pull-request", "7"],
+        &[
+            "--verify",
+            "--seal",
+            "--keys-ref",
+            "refs/remotes/origin/main",
+        ],
+        &["--seal"],
+    ];
+    for form in removed {
+        let arguments = ["rune", "sign"].iter().chain(form).copied();
+        let Err(error) = Cli::try_parse_from(arguments) else {
+            panic!("rune sign {} should be refused", form.join(" "));
+        };
+        assert_eq!(error.exit_code(), 2, "rune sign {}", form.join(" "));
+    }
+}
+
+#[test]
+fn sign_keeps_the_queue_steps_and_the_three_flags() {
+    let kept: [&[&str]; 11] = [
+        &["queue"],
+        &["queue", "--prune"],
+        &["queue", "change/x", "--receipt", "check.log"],
+        &["queue", "change/x", "--range", "--receipt", "check.log"],
+        &["next"],
+        &["all"],
+        &["show", "change/x"],
+        &["drop", "--id", "0123456789abcdef"],
+        &["--amend"],
+        &["--tag", "v1.2.3"],
+        &["--verify"],
+    ];
+    for form in kept {
+        let arguments = ["rune", "sign"].iter().chain(form).copied();
+        assert!(
+            Cli::try_parse_from(arguments).is_ok(),
+            "rune sign {} should parse",
+            form.join(" ")
+        );
+    }
+}
+
+#[test]
+fn sign_queue_takes_a_tag_with_its_commit() {
+    let parsed = Cli::try_parse_from([
+        "rune",
+        "sign",
+        "queue",
+        "--tag",
+        "v1.2.3",
+        "25d45bbb35a8",
+        "--receipt",
+        "check.log",
+    ])
+    .expect("a tag request should parse");
+    let Some(Command::Sign {
+        action: Some(super::SignAction::Queue { target, tag, .. }),
+        ..
+    }) = parsed.command
+    else {
+        panic!("expected sign queue");
+    };
+    assert_eq!(tag.as_deref(), Some("v1.2.3"));
+    assert_eq!(target.as_deref(), Some("25d45bbb35a8"));
+
+    let refused: [&[&str]; 5] = [
+        &["queue", "--tag", "v1.2.3"],
+        &["queue", "--tag", "v1.2.3", "main", "--range"],
+        &["queue", "--tag", "v1.2.3", "main", "--prune"],
+        &["show", "change/x", "--tag", "v1.2.3"],
+        &["drop", "--tag", "v1.2.3", "--id", "0123456789abcdef"],
+    ];
+    for form in refused {
+        let arguments = ["rune", "sign"].iter().chain(form).copied();
+        assert!(
+            Cli::try_parse_from(arguments).is_err(),
+            "rune sign {} should be refused",
+            form.join(" ")
+        );
+    }
+    for form in [["show", "--tag", "v1.2.3"], ["drop", "--tag", "v1.2.3"]] {
+        let arguments = ["rune", "sign"].into_iter().chain(form);
+        assert!(Cli::try_parse_from(arguments).is_ok(), "{form:?}");
+    }
+}
+
+#[test]
 fn shell_quote_escapes_spaces_and_apostrophes() {
     assert_eq!(
         super::shell_quote("/tmp/Rune's deck"),
