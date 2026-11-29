@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+[0.8.0]: https://github.com/runedeck/rune/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/runedeck/rune/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/runedeck/rune/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/runedeck/rune/compare/v0.5.0...v0.6.0
@@ -32,6 +33,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - **Breaking:** Remove `rune sign open`, `submit`, and `adopt`, and the `open` and `merge` request kinds. A pull request needs no seal.
 - **Breaking:** Remove `--seal`, `--pull-request`, and `--keys-ref` from `rune sign --verify`. It still checks one signature against `KEYS`.
+
+## [0.8.0] - 2026-11-29
+
+### Added
+
+- Read an unset `from_env` key through secretspec from the manifest `secrets` or `RUNE_SECRETS` names, or from `~/.config/rune/secretspec.toml` when no env file is named.
+- Pass `--profile <name>` to secretspec when the config key `secrets_profile` or `RUNE_SECRETS_PROFILE` names a profile. Without a name, secretspec uses its own default profile.
+
+### Changed
+
+- Skip the env file when a secrets manifest applies. A failed read names the key and the manifest, and never repeats secretspec's report, which can quote a value.
 
 ### Fixed
 
@@ -65,8 +77,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 - Add `rune ask <QUESTIONS> [TEXT]`, which asks a judging model a question set about one text and prints the typed answers. The `ask:` section names its routes.
 - Refuse `rune run jev` and `rune launch jev` with a pointer to `rune ask`, because a judging model is a different kind of tool from a harness.
-- Read an unset `from_env` key through secretspec from the manifest `secrets` or `RUNE_SECRETS` names, or from `~/.config/rune/secretspec.toml` when no env file is named.
-- Pass `--profile <name>` to secretspec when the config key `secrets_profile` or `RUNE_SECRETS_PROFILE` names a profile. Without a name, secretspec uses its own default profile.
 - Register Cursor as a hook harness beside Claude and Codex: `rune hook install` writes rune's entries into `~/.cursor/hooks.json` after every entry that is not rune's.
 - Name one harness or a list with `--harness` in `rune hook install` and `rune hook remove`, and turn one handler off or on per harness with `rune hook off` and `rune hook on`.
 - Add `policy: <name>` to a hook handler. The dispatcher asks the agent policy before it starts the handler, skips a refused one without a failure, and records `skipped by policy: <name> (<layer>)`.
@@ -83,7 +93,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
-- Skip the env file when a secrets manifest applies. A failed read names the key and the manifest, and never repeats secretspec's report, which can quote a value.
 - Embed the skeleton at commit `d7c9bdf`, so `rune init` records that commit in `answers.yaml`. Skeleton commits after it are not in this release. A sync brings them.
 - Spell the id segment `gpt` as `GPT` in the identity the hook writes for a model the roster does not list, as the skeleton's `author-identity.py` does. A listed identity keeps its spelling.
 
