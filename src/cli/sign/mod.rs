@@ -1,14 +1,12 @@
-//! The owner's key ceremony as one command each: sealing a reviewed
-//! branch with an empty signed commit, signing release tags, and
-//! verifying either against the repository's `KEYS` file.
+//! The owner's key as one command each: signing a release tag, signing the
+//! head commit again, and verifying a tag or a commit against the
+//! repository's `KEYS` file. The signing queue is the `queue` module.
 // A facet of the CLI root: the parent owns the module wiring and the
 // shared helpers, and each facet uses them freely.
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
 mod queue;
-pub(crate) mod seal;
-mod verify;
 
 pub(crate) use queue::state_dir;
 
@@ -16,8 +14,6 @@ use rune::error::ErrorKind;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-const SEAL_SUBJECT: &str = "seal: approve";
 
 /// The graft file every git the signer runs reads: the null device, so no
 /// `info/grafts` line of the repository is read.
@@ -73,36 +69,15 @@ fn git_config_count(command: &Command) -> Option<usize> {
     count.to_str()?.parse().ok()
 }
 
-/// The options of `rune sign --verify --seal`.
-pub(crate) struct SealCheck<'a> {
-    pub reference: &'a str,
-    /// The pull request under check. Without it, exactly one open pull
-    /// request must have the ref as its head.
-    pub pull_request: Option<u64>,
-    /// The ref `KEYS` is read from. Defaults to the protected branch on
-    /// `origin`.
-    pub keys_ref: Option<&'a str>,
-}
-
+/// `rune sign` with a flag and no queue step. The argument parser refuses a
+/// call with neither, so the last arm is a guard, never a default action.
 pub(crate) fn execute(
     amend: bool,
     tag: Option<&str>,
     commit: Option<&str>,
     verify: Option<&str>,
-    seal: Option<&str>,
-    pull_request: Option<u64>,
-    keys_ref: Option<&str>,
 ) -> Result<i32, Error> {
     if let Some(reference) = verify {
-        // `--verify --seal <ref>` and `--verify <ref> --seal` both name
-        // the ref once; a bare `--seal` verifies the ref `--verify` names.
-        if let Some(sealed) = seal {
-            return verify::seals(&SealCheck {
-                reference: if sealed == "HEAD" { reference } else { sealed },
-                pull_request,
-                keys_ref,
-            });
-        }
         return verify_reference(reference);
     }
     if let Some(name) = tag {
@@ -111,67 +86,60 @@ pub(crate) fn execute(
     if amend {
         return amend_head();
     }
-    seal_branch()
+    Err(Error::new(
+        ErrorKind::Config,
+        "rune sign needs --tag, --verify, --amend, or a queue step: see `rune sign --help`",
+    ))
 }
 
 pub(crate) fn run_queue(action: super::SignAction, json: bool) -> Result<i32, Error> {
     use super::SignAction;
     match action {
         SignAction::Queue {
-            bookmark,
+            target,
+            tag,
             receipt,
             repo,
             prune,
             range,
         } => queue::queue(
-            bookmark.as_deref(),
+            target.as_deref(),
+            tag.as_deref(),
             receipt.as_deref(),
             repo.as_deref(),
             prune,
             range,
             json,
         ),
-        SignAction::Submit {
-            bookmark,
-            receipt,
-            repo,
-        } => queue::submit(&bookmark, receipt.as_deref(), repo.as_deref(), json),
-        SignAction::Open {
-            bookmark,
-            body_file,
-            queue,
-            repo,
-        } => queue::open(
-            &bookmark,
-            body_file.as_deref(),
-            queue,
-            repo.as_deref(),
-            json,
-        ),
-        SignAction::Adopt { number, repo } => queue::adopt(number, repo.as_deref(), json),
         SignAction::Next => queue::next(json),
         SignAction::All => queue::all(json),
-        SignAction::Show { bookmark, id, repo } => {
-            queue::show(bookmark.as_deref(), id.as_deref(), repo.as_deref(), json)
-        }
-        SignAction::Drop { bookmark, id, repo } => {
-            queue::drop(bookmark.as_deref(), id.as_deref(), repo.as_deref())
-        }
+        SignAction::Show {
+            bookmark,
+            tag,
+            id,
+            repo,
+        } => queue::show(
+            &queue::Selector {
+                bookmark: bookmark.as_deref(),
+                tag: tag.as_deref(),
+                id: id.as_deref(),
+                repository: repo.as_deref(),
+            },
+            json,
+        ),
+        SignAction::Drop {
+            bookmark,
+            tag,
+            id,
+            repo,
+        } => queue::drop(&queue::Selector {
+            bookmark: bookmark.as_deref(),
+            tag: tag.as_deref(),
+            id: id.as_deref(),
+            repository: repo.as_deref(),
+        }),
         SignAction::GpgShim { state, args } => queue::gpg_shim(&state, &args),
     }
-}
-
-fn seal_branch() -> Result<i32, Error> {
-    let branch = current_branch()?;
-    ensure_index_clean()?;
-    run_signing_git(&["commit", "--allow-empty", "-S", "-m", SEAL_SUBJECT])?;
-    run_interactive_git(&["verify-commit", "HEAD"])?;
-    let remote = branch_push_remote(&branch)?;
-    let refspec = branch_push_refspec(&branch);
-    run_interactive_git(&["push", &remote, &refspec])?;
-    let head = git_stdout(&["rev-parse", "HEAD"])?;
-    println!("sealed {branch} @ {head}");
-    Ok(0)
 }
 
 /// A signature is part of the commit object, so signing an existing commit
@@ -269,7 +237,7 @@ fn current_branch() -> Result<String, Error> {
     git_stdout(&["symbolic-ref", "--short", "HEAD"]).map_err(|_| {
         Error::new(
             ErrorKind::Config,
-            "HEAD is detached: seal a branch, not a commit",
+            "HEAD is detached: check out the branch whose head you sign",
         )
     })
 }
@@ -544,8 +512,8 @@ pub(crate) fn verified_status_output(success: bool, raw_status: &str) -> Option<
 }
 
 /// Environment identity overrides (agent sessions export them) never apply
-/// to a seal or tag: the signature is the owner's act, so the objects carry
-/// the owner's configured identity.
+/// to a signed tag or a commit signed again: the signature is the owner's
+/// act, so the objects carry the owner's configured identity.
 pub(crate) const IDENTITY_OVERRIDES: [&str; 6] = [
     "GIT_AUTHOR_NAME",
     "GIT_AUTHOR_EMAIL",

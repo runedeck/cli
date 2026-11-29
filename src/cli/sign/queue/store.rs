@@ -63,14 +63,17 @@ pub(crate) enum Kind {
     /// The recorded head is signed in place (CLI-0041).
     #[default]
     Head,
-    /// An open-seal is signed above the head, pushed, and the draft pull
-    /// request flips to ready with the nonce in its body.
-    Open,
-    /// A merge-seal is signed above the reviewed head. Nothing pushes.
-    Merge,
     /// Every commit a direct push of the head adds is signed in place, in
     /// one run.
     Range,
+    /// A signed annotated tag is created on the recorded commit, verified,
+    /// and pushed.
+    Tag,
+    /// A record of a kind this version does not sign. It lists as stale,
+    /// so the owner can inspect, withdraw, or prune it, and the rest of
+    /// the queue stays readable.
+    #[serde(other)]
+    Retired,
 }
 
 /// What `rune sign queue --range` recorded: the commits between the
@@ -85,59 +88,19 @@ pub(crate) struct RangeRequest {
     pub commits: Vec<Identity>,
 }
 
-/// What `rune sign open --queue` recorded for the owner to complete.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct OpenRequest {
-    pub repo: String,
-    pub base: String,
-    pub pull_request: u64,
-    /// The validated body, kept beside the request so the flip appends the
-    /// nonce to the text the session validated.
-    pub body: String,
-}
-
-/// The ledger state `rune sign submit` observed and recorded on a request,
-/// shown to the owner before the key.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Coverage {
-    pub repo: String,
-    pub pull_request: u64,
-    pub base: String,
-    pub reviewed_sha: String,
-    pub generation: u64,
-    /// The sha256 of the ledger artifact the admission read, which the
-    /// merge-seal names.
-    #[serde(default)]
-    pub digest: String,
-    /// `clean` or `free-lanes-only`.
-    pub verdict: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-    pub lanes: std::collections::BTreeMap<String, String>,
-    pub threads: Vec<Thread>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Thread {
-    pub id: String,
-    /// The lane whose login opened the thread, or `None` for a human's.
-    #[serde(default)]
-    pub lane: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub disposition: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Request {
     pub id: String,
     pub repository: String,
     pub workspace: String,
+    /// The bookmark whose head the request names. Empty for a `tag`
+    /// request, which names a commit and no bookmark.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bookmark: String,
+    /// The bookmark's head, or for a `tag` request the commit to tag.
     pub head: Identity,
-    /// Absent only for an `open` request, which the draft and the body
-    /// qualify instead of a check log.
+    /// Every request a session queues carries one. A record without one
+    /// is refused at the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<Receipt>,
     pub requested_at: String,
@@ -145,17 +108,45 @@ pub(crate) struct Request {
     #[serde(default)]
     pub kind: Kind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub open: Option<OpenRequest>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coverage: Option<Coverage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub range: Option<RangeRequest>,
+    /// The tag name of a `tag` request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The id the owner's key produced: the signed commit, or for a `tag`
+    /// request the signed tag object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<Claim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+}
+
+/// What a request is for. One repository holds one live request for each
+/// subject. A tag prints as `tag <name>`, which no bookmark name can be,
+/// because git allows no space in a ref name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Subject<'a> {
+    Bookmark(&'a str),
+    Tag(&'a str),
+}
+
+impl std::fmt::Display for Subject<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bookmark(bookmark) => formatter.write_str(bookmark),
+            Self::Tag(tag) => write!(formatter, "tag {tag}"),
+        }
+    }
+}
+
+impl Request {
+    pub(crate) fn subject(&self) -> Subject<'_> {
+        match (self.kind, self.tag.as_deref()) {
+            (Kind::Tag, Some(tag)) => Subject::Tag(tag),
+            _ => Subject::Bookmark(&self.bookmark),
+        }
+    }
 }
 
 pub(crate) struct Store {
@@ -410,10 +401,10 @@ fn hex_prefix(bytes: &[u8], length: usize) -> String {
 }
 
 /// A request id: short, unique enough for one machine, and safe as a file
-/// name whatever the bookmark is called.
-pub(crate) fn new_request_id(repository: &str, bookmark: &str) -> String {
+/// name whatever the bookmark or the tag is called.
+pub(crate) fn new_request_id(repository: &str, subject: &str) -> String {
     short_digest(&format!(
-        "{repository}\n{bookmark}\n{}\n{}",
+        "{repository}\n{subject}\n{}\n{}",
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
         std::process::id()
     ))

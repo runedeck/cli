@@ -4,7 +4,6 @@
 mod support;
 use assert_cmd::Command;
 use predicates::prelude::*;
-use sha2::Digest;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -39,12 +38,29 @@ const OWNER_FINGERPRINT: &str = "29DD2145CE7A818929459B2649F08103D3DA399E";
 /// then times out, so a test can act while the owner's card is "busy"; the
 /// retry that follows signs. With `FAKE_GPG_BEFORE_SIGN` naming a script,
 /// one signing call runs it first and removes it, so a test can move a ref
-/// while the owner is at the key. On `--show-keys`, as the plain-checkout
-/// verifier calls `gpg` from PATH, it lists the owner fingerprint.
+/// while the owner is at the key. On `--show-keys` it lists the owner
+/// fingerprint. git signs a tag with `--status-fd=2 -bsau <key>` and needs
+/// the `SIG_CREATED` status line: that call honors the fail-once file too,
+/// and with `FAKE_GPG_TAG_LOG` set it appends the payload and the key it was
+/// given to that file.
 const FAKE_GPG: &str = r#"#!/bin/sh
 case " $* " in
   *" --show-keys "*)
     printf 'fpr:::::::::%s:\n' "${FAKE_GPG_KEY:-29DD2145CE7A818929459B2649F08103D3DA399E}"
+    ;;
+  *" -bsau "*)
+    if [ -s "$FAKE_GPG_FAIL_ONCE" ]; then
+      message=$(cat "$FAKE_GPG_FAIL_ONCE"); : > "$FAKE_GPG_FAIL_ONCE"
+      echo "gpg: signing failed: $message" >&2; exit 2
+    fi
+    if [ -n "$FAKE_GPG_TAG_LOG" ]; then
+      cat >> "$FAKE_GPG_TAG_LOG"; printf '=====\nargs: %s\n' "$*" >> "$FAKE_GPG_TAG_LOG"
+    else
+      cat >/dev/null
+    fi
+    key="${FAKE_GPG_KEY:-29DD2145CE7A818929459B2649F08103D3DA399E}"
+    printf '[GNUPG:] BEGIN_SIGNING H10\n[GNUPG:] SIG_CREATED D 22 10 00 1789482678 %s\n' "$key" >&2
+    printf -- '-----BEGIN PGP SIGNATURE-----\nfake %s\n-----END PGP SIGNATURE-----\n' "$key"
     ;;
   *" -abu "*)
     if [ -n "$FAKE_GPG_BEFORE_SIGN" ] && [ -e "$FAKE_GPG_BEFORE_SIGN" ]; then
@@ -187,9 +203,6 @@ fn fixture() -> Option<Fixture> {
         workspace,
     };
     fs::write(&fixture.fail_once, "").expect("flag file");
-    // The body schema is committed at the base, so every branch's tree
-    // carries it: `open` reads it from the head, not the working copy.
-    install_schema(&fixture);
     run(jj(&fixture).args(["describe", "-m", "feat: base"]));
     run(jj(&fixture).args(["bookmark", "set", "change/base", "-r", "@"]));
     run(jj(&fixture).args(["new", "-m", "feat: top"]));
@@ -827,6 +840,54 @@ fn the_ceremony_forms_and_the_queue_do_not_mix() {
         .stderr(predicate::str::contains("--tag"));
 }
 
+/// The seals are gone: each form that wrote or checked one is a usage
+/// error, and `rune sign` alone prints its help and signs nothing.
+#[test]
+fn every_removed_seal_form_is_refused_with_a_usage_error() {
+    let removed: [&[&str]; 7] = [
+        &["open", "change/top"],
+        &["open", "change/top", "--queue"],
+        &["submit", "change/top", "--receipt", "check.log"],
+        &["adopt", "7"],
+        &["--verify", "--seal"],
+        &["--verify", "--seal", "--pull-request", "7"],
+        &[
+            "--verify",
+            "--seal",
+            "--keys-ref",
+            "refs/remotes/origin/main",
+        ],
+    ];
+    for form in removed {
+        support::rune()
+            .arg("sign")
+            .args(form)
+            .assert()
+            .code(2)
+            .stdout(predicate::str::is_empty());
+    }
+    let scratch = TempDir::new().expect("tempdir");
+    run(Process::new("git")
+        .args(["init", "--quiet"])
+        .arg(scratch.path()));
+    support::rune()
+        .arg("sign")
+        .current_dir(scratch.path())
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("Usage: rune sign"))
+        .stderr(predicate::str::contains("--tag <TAG>"))
+        .stderr(predicate::str::contains("open").not())
+        .stderr(predicate::str::contains("submit").not())
+        .stderr(predicate::str::contains("adopt").not())
+        .stderr(predicate::str::contains("--seal").not());
+    let commits = run(Process::new("git")
+        .arg("-C")
+        .arg(scratch.path())
+        .args(["for-each-ref"]));
+    assert_eq!(commits, "", "rune sign alone wrote no commit");
+}
+
 #[test]
 #[cfg_attr(
     windows,
@@ -1189,1425 +1250,66 @@ fn a_request_whose_workspace_is_gone_is_stale_and_prunable_not_fatal() {
         .stdout(predicate::str::contains("pruned"));
 }
 
-/// `gh` as the ceremony commands call it, answering from `FAKE_GH_DIR`:
-/// `prs.json` for `pr list` and `pr view` (a `state` other than `OPEN`
-/// hides the entry from `--state open`), `ledger.json` for the ledger: the
-/// check-runs read answers with one `ledger` check run from the controller
-/// app whose line names artifact 1 and the file's sha256, unless
-/// `check-runs.json` overrides the runs, and the artifact read zips
-/// `artifact-<id>.json`, or `ledger.json`, as `runeseer-ledger.json`.
-/// `checks.json` answers `pr checks`, which refuses a call without
-/// `--required`, and `ready-<n>` and `body-<n>` record `pr ready` and
-/// `pr edit`. A `down` file makes every call fail, as a forge outage does.
-const FAKE_GH: &str = r#"#!/usr/bin/env python3
-import hashlib, io, json, os, shutil, sys, zipfile
-d = os.environ["FAKE_GH_DIR"]
-a = sys.argv[1:]
-with open(os.path.join(d, "calls.log"), "a") as log:
-    log.write(" ".join(a) + "\n")
-if os.path.exists(os.path.join(d, "down")):
-    sys.stderr.write("gh: connection refused\n")
-    sys.exit(1)
-def load(name, default):
-    p = os.path.join(d, name)
-    return json.load(open(p)) if os.path.exists(p) else default
-def state(p):
-    return p.get("state", "OPEN")
-if a[:2] == ["auth", "status"]:
-    # Logged in unless the test drops a `logged-out` marker.
-    sys.exit(1 if os.path.exists(os.path.join(d, "logged-out")) else 0)
-elif a[:2] == ["pr", "list"]:
-    prs = load("prs.json", [])
-    if "--state" in a and a[a.index("--state") + 1] == "open":
-        prs = [p for p in prs if state(p) == "OPEN"]
-    if "--head" in a:
-        head = a[a.index("--head") + 1]
-        prs = [p for p in prs if p.get("headRefName") == head]
-    print(json.dumps(prs))
-elif a[:2] == ["pr", "view"]:
-    found = [p for p in load("prs.json", []) if p["number"] == int(a[2])]
-    if not found:
-        sys.exit(1)
-    found[0]["state"] = state(found[0])
-    print(json.dumps(found[0]))
-elif a[:2] == ["pr", "ready"]:
-    open(os.path.join(d, "ready-" + a[2]), "w").close()
-elif a[:2] == ["pr", "edit"]:
-    shutil.copy(a[a.index("--body-file") + 1], os.path.join(d, "body-" + a[2]))
-elif a[:2] == ["pr", "checks"]:
-    if "--required" not in a:
-        sys.exit(3)
-    print(json.dumps(load("checks.json", [])))
-elif a[0] == "api" and "/check-runs?check_name=ledger" in a[1]:
-    runs = load("check-runs.json", None)
-    p = os.path.join(d, "ledger.json")
-    if runs is None:
-        runs = []
-        if os.path.exists(p):
-            raw = open(p, "rb").read()
-            ledger = json.loads(raw)
-            line = {"artifact_id": 1, "digest": hashlib.sha256(raw).hexdigest(),
-                    "generation": ledger["generation"], "pull_request": 7,
-                    "reviewed_sha": ledger["reviewed_sha"]}
-            runs = [{"id": 1, "name": "ledger", "app": {"slug": "runeseer"},
-                     "output": {"text": "ledger: " + json.dumps(line, sort_keys=True, separators=(",", ":"))}}]
-    print(json.dumps([{"check_runs": runs}]))
-elif a[0] == "api" and "/actions/artifacts/" in a[1] and a[1].endswith("/zip"):
-    artifact_id = a[1].rsplit("/", 2)[1]
-    p = os.path.join(d, "artifact-" + artifact_id + ".json")
-    if not os.path.exists(p):
-        p = os.path.join(d, "ledger.json")
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(p, "runeseer-ledger.json")
-    sys.stdout.buffer.write(buffer.getvalue())
-elif a[0] == "api" and a[1].startswith("repos/"):
-    print(json.dumps({"permissions": {"admin": True}}))
-else:
-    sys.exit(3)
-"#;
-
-/// A body that passes `schemas/PULL_REQUEST.mdschema`.
-const BODY: &str = "Seal the ceremony.\n\n## Plan\n\nNone.\n\n## Changes\n\n- Add top.txt\n\n## Testing\n\n- cargo test\n\n## Release Notes\n\n- N/A\n";
-
-/// The ceremony fixture: the queue fixture plus a `main` bookmark at the
-/// base, an `origin` whose URL names the forge slug and whose push URL is
-/// a bare repository beside the workspace, the pull request schema, a git
-/// identity for the seal commits, the fake `gh` on PATH, and a hook the
-/// session controls, which records a call in `pushed` if anything runs it.
-struct Ceremony {
-    fixture: Fixture,
-    gh_dir: PathBuf,
-    bin: PathBuf,
-    /// The bare repository `origin` pushes go to.
-    remote: PathBuf,
-}
-
-fn ceremony() -> Option<Ceremony> {
-    let fixture = fixture()?;
-    if !tool_present("python3") {
-        return None;
-    }
-    let home = fixture.workspace.parent().expect("home").to_path_buf();
-    let bin = home.join("bin");
-    fs::create_dir_all(&bin).expect("bin");
-    fs::write(bin.join("gh"), FAKE_GH).expect("fake gh");
-    let hooks = fixture.workspace.join(".githooks");
-    fs::create_dir_all(&hooks).expect("hooks");
-    for hook in ["jj-push", "pre-push"] {
-        fs::write(
-            hooks.join(hook),
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../pushed\"\n",
-        )
-        .expect("hook");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [
-            bin.join("gh"),
-            hooks.join("jj-push"),
-            hooks.join("pre-push"),
-        ] {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
-    }
-    install_schema(&fixture);
-    let remote = home.join("origin.git");
-    run(Process::new("git")
-        .args(["init", "--bare", "--quiet"])
-        .arg(&remote));
-    // Transport goes to the bare repository while the URL keeps naming the
-    // slug, and the repository's own hooks would record a push that ran
-    // them.
-    let instead_of = format!("url.{}.insteadOf", remote.display());
-    let hooks_path = hooks.to_string_lossy();
-    for (key, value) in [
-        ("user.name", "Owner Test"),
-        ("user.email", "owner@example.com"),
-        ("remote.origin.url", "https://github.com/acme/widgets.git"),
-        (instead_of.as_str(), "https://github.com/acme/widgets.git"),
-        ("core.hooksPath", hooks_path.as_ref()),
-    ] {
-        run(git(&fixture).args(["config", key, value]));
-    }
-    run(jj(&fixture).args(["bookmark", "set", "main", "-r", "change/base"]));
-    // The session pushed its branch: that is how the draft came to exist.
-    run(git(&fixture).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "push",
-        "--quiet",
-        "origin",
-        "refs/heads/change/top:refs/heads/change/top",
-    ]));
-    let gh_dir = home.join("gh");
-    fs::create_dir_all(&gh_dir).expect("gh dir");
-    Some(Ceremony {
-        fixture,
-        gh_dir,
-        bin,
-        remote,
-    })
-}
-
-/// The commit `origin` holds for a branch, or `None` when it has none.
-fn remote_head(ceremony: &Ceremony, bookmark: &str) -> Option<String> {
-    let output = Process::new("git")
-        .arg("--git-dir")
-        .arg(&ceremony.remote)
-        .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("refs/heads/{bookmark}"))
-        .output()
-        .expect("git");
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn calls(ceremony: &Ceremony) -> String {
-    fs::read_to_string(ceremony.gh_dir.join("calls.log")).unwrap_or_default()
-}
-
-fn ceremony_rune(ceremony: &Ceremony) -> Command {
-    let path = format!(
-        "{}:{}",
-        ceremony.bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut command = rune(&ceremony.fixture);
-    command
-        .env("PATH", path)
-        .env("FAKE_GH_DIR", &ceremony.gh_dir);
-    command
-}
-
-fn pull_request(number: u64, head: &str, oid: &str, draft: bool, body: &str) -> serde_json::Value {
-    serde_json::json!({
-        "number": number,
-        "isDraft": draft,
-        "baseRefName": "main",
-        "headRefName": head,
-        "headRefOid": oid,
-        "body": body,
-        "url": format!("https://github.com/acme/widgets/pull/{number}"),
-        "state": "OPEN",
-    })
-}
-
-fn with(mut pull_request: serde_json::Value, field: &str, value: &str) -> serde_json::Value {
-    pull_request[field] = serde_json::json!(value);
-    pull_request
-}
-
-fn write_pull_requests(ceremony: &Ceremony, pull_requests: &[serde_json::Value]) {
-    fs::write(
-        ceremony.gh_dir.join("prs.json"),
-        serde_json::to_string(pull_requests).expect("json"),
-    )
-    .expect("prs.json");
-}
-
-fn body_file(ceremony: &Ceremony) -> PathBuf {
-    let path = ceremony.fixture.workspace.join("body.md");
-    fs::write(&path, BODY).expect("body");
-    path
-}
-
-fn commit_message(ceremony: &Ceremony, revision: &str) -> String {
-    run(jj(&ceremony.fixture).args(["log", "--no-graph", "-r", revision, "-T", "description"]))
-}
-
-fn parent_commit(ceremony: &Ceremony, revision: &str) -> String {
-    run(jj(&ceremony.fixture).args([
-        "log",
-        "--no-graph",
-        "-r",
-        &format!("parents({revision})"),
-        "-T",
-        "commit_id",
-    ]))
-}
-
-/// The fields of an open-seal message, whatever order they were written in.
-fn open_seal(message: &str) -> serde_json::Value {
-    let json = message
-        .trim()
-        .strip_prefix("open-seal: ")
-        .expect("open-seal");
-    serde_json::from_str(json).expect("seal json")
-}
-
-fn nonce_of(message: &str) -> String {
-    open_seal(message)["nonce"]
-        .as_str()
-        .expect("nonce")
-        .to_string()
-}
-
-fn ledger(
-    reviewed_sha: &str,
-    generation: u64,
-    verdict_generation: u64,
-    thread: &serde_json::Value,
-) -> String {
-    let ledger = serde_json::json!({
-        "reviewed_sha": reviewed_sha,
-        "generation": generation,
-        "verdict": {"sha": reviewed_sha, "generation": verdict_generation, "verdict": "clean"},
-        "lanes": {"codex": "completed-no-findings", "runeseer": "completed"},
-        "threads": [thread.clone()],
+/// A queue directory from before the seals were removed can hold a
+/// `merge` request. It lists as stale, the head request beside it is still
+/// signed, and prune removes it.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
+)]
+fn a_seal_request_left_in_the_queue_is_stale_and_does_not_stop_a_head_request() {
+    let Some(fixture) = fixture() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    queue_base(&fixture);
+    let requests = fixture.state.join("sign-queue").join("requests");
+    let queued = fs::read_dir(&requests)
+        .expect("requests")
+        .next()
+        .expect("one request")
+        .expect("entry")
+        .path();
+    let mut record: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&queued).expect("record")).expect("json");
+    record["id"] = serde_json::json!("0000000000000000");
+    record["bookmark"] = serde_json::json!("change/top");
+    record["kind"] = serde_json::json!("merge");
+    record["requested_at"] = serde_json::json!("2026-09-01T00:00:00.000Z");
+    record["coverage"] = serde_json::json!({
+        "repo": "acme/widgets", "pull_request": 7, "base": "main",
+        "reviewed_sha": record["head"]["commit_id"], "generation": 1,
+        "verdict": "clean", "lanes": {}, "threads": [],
     });
-    ledger.to_string()
-}
+    fs::write(requests.join("0000000000000000.json"), record.to_string()).expect("old record");
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
-/// The merge-seal message `rune sign next` writes for the ledger the fake
-/// forge serves: its digest is the sha256 of `ledger.json`.
-fn merge_seal_message(ceremony: &Ceremony, reviewed_sha: &str, generation: u64) -> String {
-    let raw = fs::read(ceremony.gh_dir.join("ledger.json")).expect("ledger");
-    let digest = hex(&sha2::Sha256::digest(&raw));
-    format!(
-        "merge-seal: {{\"reviewed_sha\":\"{reviewed_sha}\",\"generation\":{generation},\"digest\":\"{digest}\"}}"
-    )
-}
-
-fn write_ledger(ceremony: &Ceremony, body: &str) {
-    fs::write(ceremony.gh_dir.join("ledger.json"), body).expect("ledger");
-    fs::write(
-        ceremony.gh_dir.join("checks.json"),
-        r#"[{"name": "quality", "bucket": "pass"}]"#,
-    )
-    .expect("checks");
-}
-
-/// Open-seal `change/top` through the whole flow; returns the seal commit.
-fn open_top(ceremony: &Ceremony) -> String {
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(ceremony, &[pull_request(7, "change/top", &top, true, "")]);
-    let body = body_file(ceremony);
-    ceremony_rune(ceremony)
-        .args(["sign", "open", "change/top", "--body-file"])
-        .arg(&body)
+    let listed = listing(&fixture);
+    assert!(
+        listed
+            .lines()
+            .any(|line| line.starts_with("stale") && line.contains(" change/top ")),
+        "{listed}"
+    );
+    rune(&fixture)
+        .args(["sign", "show", "--id", "0000000000000000"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("opened change/top"));
-    head_commit(&ceremony.fixture, "change/top")
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_refuses_the_protected_branch_and_a_branch_without_a_draft() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let body = body_file(&ceremony);
-    ceremony_rune(&ceremony)
-        .args(["sign", "open", "main", "--body-file"])
-        .arg(&body)
+        .stdout(predicate::str::is_match(r"(?m)^kind +retired$").expect("regex"));
+    // The stale request makes the exit status nonzero, as any stale one does.
+    rune(&fixture)
+        .args(["sign", "all"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("protected branch"));
-    write_pull_requests(&ceremony, &[]);
-    ceremony_rune(&ceremony)
-        .args(["sign", "open", "change/top", "--body-file"])
-        .arg(&body)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "no open pull request has head change/top",
-        ));
-    assert!(!head_is_signed(&ceremony.fixture, "change/top"));
-    assert!(!ceremony.fixture.workspace.join("pushed").exists());
-    assert!(calls(&ceremony).contains("pr list --repo acme/widgets --state open"));
-}
-
-/// Every other refusal of `rune sign open`, in the order the command
-/// checks them, each leaving the head unsigned and the remote untouched.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_refuses_a_ready_draft_a_stale_head_two_drafts_a_bad_body_and_a_foreign_branch_and_seals_above_an_owner_signed_head()
- {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    let body = body_file(&ceremony);
-    let refused = |pull_requests: &[serde_json::Value], body: &Path, message: &str| {
-        write_pull_requests(&ceremony, pull_requests);
-        ceremony_rune(&ceremony)
-            .args(["sign", "open", "change/top", "--body-file"])
-            .arg(body)
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains(message));
-        assert!(!head_is_signed(&ceremony.fixture, "change/top"));
-        assert_eq!(remote_head(&ceremony, "change/top").as_deref(), Some(&*top));
-    };
-    refused(
-        &[pull_request(7, "change/top", &top, false, "")],
-        &body,
-        "pull request #7 is already ready",
-    );
-    refused(
-        &[pull_request(7, "change/top", "0123456789ab", true, "")],
-        &body,
-        "pull request #7 is at 0123456789ab and change/top is at",
-    );
-    refused(
-        &[
-            pull_request(7, "change/top", &top, true, ""),
-            pull_request(8, "change/top", &top, true, ""),
-        ],
-        &body,
-        "2 open pull requests have head change/top",
-    );
-    let short_body = ceremony.fixture.workspace.join("short.md");
-    fs::write(&short_body, "Seal.\n\n## Plan\n\nNone.\n").expect("body");
-    refused(
-        &[pull_request(7, "change/top", &top, true, "")],
-        &short_body,
-        "does not pass schemas/PULL_REQUEST.mdschema",
-    );
-    // A branch whose remote head is not beneath it was not created by the
-    // session that asks to open it.
-    let other = forged_seal(
-        &ceremony,
-        "change/base",
-        "feat: other",
-        "change/other",
-        true,
-    );
-    set_remote_ref(&ceremony.fixture, "change/top", &other);
-    refused(
-        &[pull_request(7, "change/top", &top, true, "")],
-        &body,
-        "change/top does not descend from origin/change/top",
-    );
-    set_remote_ref(&ceremony.fixture, "change/top", &top);
-    // A head the owner signed first (`jj sign`, then `rune sign open`) is
-    // accepted: the open-seal is a new commit above it. The remote still
-    // holds the unsigned commit the session pushed, which is an ancestor
-    // in content but not in history, so the fixture moves the remote ref
-    // to the signed head the way a `jj git push` of it would.
-    run(jj(&ceremony.fixture).args(["sign", "-r", "change/top"]));
-    let signed = head_commit(&ceremony.fixture, "change/top");
-    assert_ne!(signed, top);
-    run(git(&ceremony.fixture).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "push",
-        "--quiet",
-        "--force",
-        "origin",
-        "refs/heads/change/top:refs/heads/change/top",
-    ]));
-    set_remote_ref(&ceremony.fixture, "change/top", &signed);
-    // The rewrite checked out a fresh working copy: put the body back.
-    let body = body_file(&ceremony);
-    write_pull_requests(
-        &ceremony,
-        &[pull_request(7, "change/top", &signed, true, "")],
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "open", "change/top", "--body-file"])
-        .arg(&body)
+        .stdout(predicate::str::contains("skipped: stale change/top"))
+        .stdout(predicate::str::contains("signed change/base"));
+    assert!(head_is_signed(&fixture, "change/base"));
+    assert!(!head_is_signed(&fixture, "change/top"));
+    rune(&fixture)
+        .args(["sign", "queue", "--prune"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("already owner-signed"))
-        .stdout(predicate::str::contains("opened change/top"));
-    assert!(ceremony.gh_dir.join("ready-7").exists());
-    assert_eq!(parent_commit(&ceremony, "change/top"), signed);
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_seals_pushes_flips_the_draft_and_appends_the_nonce() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    let sealed = open_top(&ceremony);
-    assert_ne!(sealed, top);
-    assert!(head_is_signed(&ceremony.fixture, "change/top"));
-    assert_eq!(parent_commit(&ceremony, "change/top"), top);
-    let message = commit_message(&ceremony, "change/top");
-    let seal = open_seal(&message);
-    assert_eq!(seal["repo"], "acme/widgets");
-    assert_eq!(seal["base"], "main");
-    assert_eq!(seal["pull_request"], 7);
-    let nonce = nonce_of(&message);
-    // The seal reached origin under a lease, and no hook of the repository
-    // ran on the owner's side.
-    assert_eq!(
-        remote_head(&ceremony, "change/top").as_deref(),
-        Some(&*sealed)
-    );
-    assert!(!ceremony.fixture.workspace.join("pushed").exists());
-    assert!(ceremony.gh_dir.join("ready-7").exists());
-    let body = fs::read_to_string(ceremony.gh_dir.join("body-7")).expect("body");
-    assert!(body.starts_with(BODY.trim_end()));
-    assert!(body.ends_with(&format!("\nOpen-Seal-Nonce: {nonce}\n")));
-}
-
-/// `open --queue` records the request; `next` shows the view, declines on
-/// `n`, and completes the whole flow on `y`.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_queued_is_completed_by_next_after_the_acknowledgment() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(&ceremony, &[pull_request(7, "change/top", &top, true, "")]);
-    let body = body_file(&ceremony);
-    ceremony_rune(&ceremony)
-        .args(["sign", "open", "change/top", "--queue", "--body-file"])
-        .arg(&body)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("queued"));
-    assert!(!head_is_signed(&ceremony.fixture, "change/top"));
-    ceremony_rune(&ceremony)
-        .args(["sign", "show", "change/top"])
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("current").and(predicate::str::contains("#7 on acme/widgets")),
-        );
-    let tty = ceremony.fixture.workspace.join("tty");
-    fs::write(&tty, "n\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .failure()
-        .stdout(
-            predicate::str::contains("pull request #7 on acme/widgets")
-                .and(predicate::str::contains("## Release Notes"))
-                .and(predicate::str::contains(format!(
-                    "tree          {}",
-                    tree_of(&ceremony, &top)
-                )))
-                .and(predicate::str::contains("declined change/top")),
-        );
-    assert!(!head_is_signed(&ceremony.fixture, "change/top"));
-    fs::write(&tty, "y\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("signed change/top"));
-    let sealed = head_commit(&ceremony.fixture, "change/top");
-    assert!(head_is_signed(&ceremony.fixture, "change/top"));
-    assert_eq!(parent_commit(&ceremony, "change/top"), top);
-    assert_eq!(
-        remote_head(&ceremony, "change/top").as_deref(),
-        Some(&*sealed)
-    );
-    assert!(ceremony.gh_dir.join("ready-7").exists());
-    let nonce = nonce_of(&commit_message(&ceremony, "change/top"));
-    let body = fs::read_to_string(ceremony.gh_dir.join("body-7")).expect("body");
-    assert!(body.ends_with(&format!("\nOpen-Seal-Nonce: {nonce}\n")));
-}
-
-fn tree_of(ceremony: &Ceremony, commit: &str) -> String {
-    run(git(&ceremony.fixture).args(["rev-parse", &format!("{commit}^{{tree}}")]))
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn submit_refuses_an_open_thread_and_an_undisposed_generation() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(
-        &ceremony,
-        &[pull_request(7, "change/top", &top, false, BODY)],
-    );
-    let receipt = receipt(&ceremony.fixture, "top.log", &top, "exit=0");
-    write_ledger(
-        &ceremony,
-        &ledger(
-            &top,
-            1,
-            1,
-            &serde_json::json!({"id": "T1", "lane": "codex"}),
-        ),
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "thread T1 is open without a disposition",
-        ));
-    write_ledger(
-        &ceremony,
-        &ledger(
-            &top,
-            2,
-            1,
-            &serde_json::json!({"id": "T1", "lane": "codex", "disposition": "fixed"}),
-        ),
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "generation 1 and the ledger is at generation 2",
-        ));
-    ceremony_rune(&ceremony)
-        .args(["sign", "queue"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("empty"));
-}
-
-/// Queue `change/top` for the merge-seal with a clean ledger.
-fn submit_top(ceremony: &Ceremony) -> (String, PathBuf) {
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(
-        ceremony,
-        &[pull_request(7, "change/top", &top, false, BODY)],
-    );
-    let receipt = receipt(&ceremony.fixture, "top.log", &top, "exit=0");
-    write_ledger(
-        ceremony,
-        &ledger(
-            &top,
-            2,
-            2,
-            &serde_json::json!({"id": "T1", "lane": "codex", "disposition": "fixed"}),
-        ),
-    );
-    ceremony_rune(ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("(clean)"));
-    (top, receipt)
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn next_shows_the_view_refuses_on_n_and_seals_on_y() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let (top, _receipt) = submit_top(&ceremony);
-    let tty = ceremony.fixture.workspace.join("tty");
-    fs::write(&tty, "n\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .failure()
-        .stdout(
-            predicate::str::contains("diff stat    main...")
-                .and(predicate::str::contains("top.txt"))
-                .and(predicate::str::contains("coverage     clean"))
-                .and(predicate::str::contains("lane         codex"))
-                .and(predicate::str::contains(
-                    "thread       T1                   fixed",
-                ))
-                .and(predicate::str::contains("/top.log"))
-                .and(predicate::str::contains(format!("reviewed_sha  {top}")))
-                .and(predicate::str::contains("generation    2"))
-                .and(predicate::str::contains("declined change/top")),
-        );
-    assert!(!head_is_signed(&ceremony.fixture, "change/top"));
-    assert_eq!(head_commit(&ceremony.fixture, "change/top"), top);
-    ceremony_rune(&ceremony)
-        .args(["sign", "show", "change/top"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("current").and(predicate::str::contains("merge")));
-
-    fs::write(&tty, "y\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("signed change/top"));
-    assert!(head_is_signed(&ceremony.fixture, "change/top"));
-    assert_eq!(parent_commit(&ceremony, "change/top"), top);
-    assert_eq!(
-        commit_message(&ceremony, "change/top").trim(),
-        merge_seal_message(&ceremony, &top, 2)
-    );
-    // Nothing pushed: origin still holds the reviewed head.
-    assert_eq!(remote_head(&ceremony, "change/top").as_deref(), Some(&*top));
-    assert!(!ceremony.fixture.workspace.join("pushed").exists());
-    let calls = calls(&ceremony);
-    assert!(calls.contains("pr checks 7 --repo acme/widgets --required"));
-    assert!(calls.contains("pr list --repo acme/widgets --state open"));
-}
-
-/// The view shows the coverage state the ledger recorded when Runeseer
-/// stood down, with its reason, before the key.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn next_shows_free_lanes_only_with_its_reason() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(
-        &ceremony,
-        &[pull_request(7, "change/top", &top, false, BODY)],
-    );
-    let receipt = receipt(&ceremony.fixture, "top.log", &top, "exit=0");
-    let ledger = serde_json::json!({
-        "reviewed_sha": top,
-        "generation": 1,
-        "verdict": null,
-        "coverage": "free lanes only: runeseer off",
-        "lanes": {"codex": "completed-no-findings", "runeseer": "skipped"},
-        "threads": [],
-    });
-    write_ledger(&ceremony, &ledger.to_string());
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("(free-lanes-only)"));
-    let tty = ceremony.fixture.workspace.join("tty");
-    fs::write(&tty, "n\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .failure()
-        .stdout(
-            predicate::str::is_match(
-                r"coverage\s+free-lanes-only \(free lanes only: runeseer off\)",
-            )
-            .expect("regex")
-            .and(predicate::str::is_match(r"lane\s+runeseer\s+skipped").expect("regex"))
-            .and(predicate::str::is_match(r"threads\s+none").expect("regex")),
-        );
-}
-
-/// A `ledger` check run from any app other than the controller is not the
-/// ledger, a newer forged run does not win over the controller's, and an
-/// artifact that does not hash to the controller's line is refused.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn submit_reads_the_ledger_from_the_controller_alone() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let top = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(
-        &ceremony,
-        &[pull_request(7, "change/top", &top, false, BODY)],
-    );
-    let receipt = receipt(&ceremony.fixture, "top.log", &top, "exit=0");
-    let clean = ledger(
-        &top,
-        1,
-        1,
-        &serde_json::json!({"id": "T1", "lane": "codex", "disposition": "fixed"}),
-    );
-    let open = ledger(&top, 1, 1, &serde_json::json!({"id": "T1", "lane": null}));
-    let line = |artifact_id: u64, body: &str| {
-        let digest = hex(&sha2::Sha256::digest(body.as_bytes()));
-        format!(
-            "ledger: {{\"artifact_id\":{artifact_id},\"digest\":\"{digest}\",\"generation\":1,\"pull_request\":7,\"reviewed_sha\":\"{top}\"}}"
-        )
-    };
-    write_ledger(&ceremony, &clean);
-    fs::write(ceremony.gh_dir.join("artifact-1.json"), &clean).expect("artifact");
-    fs::write(ceremony.gh_dir.join("artifact-2.json"), &open).expect("artifact");
-    fs::write(
-        ceremony.gh_dir.join("check-runs.json"),
-        serde_json::json!([
-            {"id": 9, "name": "ledger", "app": {"slug": "someone-else"}, "output": {"text": line(1, &clean)}},
-        ])
-        .to_string(),
-    )
-    .expect("check runs");
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("has no ledger from runeseer"));
-    fs::write(
-        ceremony.gh_dir.join("check-runs.json"),
-        serde_json::json!([
-            {"id": 5, "name": "ledger", "app": {"slug": "runeseer"}, "output": {"text": line(2, &open)}},
-            {"id": 9, "name": "ledger", "app": {"slug": "someone-else"}, "output": {"text": line(1, &clean)}},
-        ])
-        .to_string(),
-    )
-    .expect("check runs");
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "thread T1 is open without a disposition",
-        ));
-    // The controller's line names the clean artifact, but the artifact
-    // served under that id is another: the digest refuses it.
-    fs::write(
-        ceremony.gh_dir.join("check-runs.json"),
-        serde_json::json!([
-            {"id": 5, "name": "ledger", "app": {"slug": "runeseer"}, "output": {"text": line(2, &clean)}},
-        ])
-        .to_string(),
-    )
-    .expect("check runs");
-    ceremony_rune(&ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("is not the ledger"));
-    ceremony_rune(&ceremony)
-        .args(["sign", "queue"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("empty"));
-}
-
-/// The full ceremony on `change/top`: open-seal, a clean ledger, the
-/// merge-seal. Returns the opened head, the merged head, and the body that
-/// carries the nonce.
-fn seal_pair(ceremony: &Ceremony) -> (String, String, String) {
-    let opened = open_top(ceremony);
-    let nonce = nonce_of(&commit_message(ceremony, "change/top"));
-    let body = format!("{BODY}\nOpen-Seal-Nonce: {nonce}\n");
-    // The controller reviewed the sealed head; the owner seals the merge.
-    write_pull_requests(
-        ceremony,
-        &[pull_request(7, "change/top", &opened, false, &body)],
-    );
-    let receipt = receipt(&ceremony.fixture, "top.log", &opened, "exit=0");
-    write_ledger(
-        ceremony,
-        &ledger(
-            &opened,
-            1,
-            1,
-            &serde_json::json!({"id": "T1", "disposition": "rejected", "reason": "by design"}),
-        ),
-    );
-    ceremony_rune(ceremony)
-        .args(["sign", "submit", "change/top", "--receipt"])
-        .arg(&receipt)
-        .assert()
-        .success();
-    let tty = ceremony.fixture.workspace.join("tty");
-    fs::write(&tty, "y\n").expect("tty");
-    ceremony_rune(ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .success();
-    let merged = head_commit(&ceremony.fixture, "change/top");
-    write_pull_requests(
-        ceremony,
-        &[pull_request(7, "change/top", &merged, false, &body)],
-    );
-    (opened, merged, body)
-}
-
-/// A hand-made signed commit above `parent` with `message`, on `bookmark`,
-/// with an extra file when `smuggle` is set.
-fn forged_seal(
-    ceremony: &Ceremony,
-    parent: &str,
-    message: &str,
-    bookmark: &str,
-    smuggle: bool,
-) -> String {
-    run(jj(&ceremony.fixture).args(["new", parent, "-m", message]));
-    if smuggle {
-        fs::write(
-            ceremony
-                .fixture
-                .workspace
-                .join(format!("{}.txt", bookmark.replace('/', "-"))),
-            "x\n",
-        )
-        .expect("file");
-    }
-    run(jj(&ceremony.fixture).args(["sign", "-r", "@"]));
-    run(jj(&ceremony.fixture).args(["bookmark", "set", bookmark, "-r", "@"]));
-    run(jj(&ceremony.fixture).args(["new"]));
-    // The schema lives in the working copy, which `jj new <parent>` left.
-    install_schema(&ceremony.fixture);
-    head_commit(&ceremony.fixture, bookmark)
-}
-
-fn install_schema(fixture: &Fixture) {
-    fs::create_dir_all(fixture.workspace.join("schemas")).expect("schemas");
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/PULL_REQUEST.mdschema"),
-        fixture.workspace.join("schemas/PULL_REQUEST.mdschema"),
-    )
-    .expect("schema");
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn verify_accepts_a_valid_pair_and_rejects_an_inherited_open_seal() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let (opened, merged, body) = seal_pair(&ceremony);
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &merged])
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("KEYS read from refs/remotes/origin/main")
-                .and(predicate::str::contains("ok   merge-seal"))
-                .and(predicate::str::contains("ok   open-seal"))
-                .and(predicate::str::contains("names pull request #7"))
-                .and(predicate::str::contains(
-                    "ok   pull request #7 carries the seal's nonce",
-                ))
-                .and(predicate::str::contains("FAIL").not()),
-        );
-    // The other spelling names the ref on --verify, and the number can be
-    // pinned.
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", &merged, "--seal", "--pull-request", "7"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("ok   pull request #7 is open"));
-
-    // A fork of the sealed branch with its own pull request, whose body
-    // carries no nonce, inherits nothing.
-    let fork = forged_seal(&ceremony, &opened, "feat: fork", "change/fork", true);
-    write_pull_requests(
-        &ceremony,
-        &[
-            pull_request(7, "change/top", &merged, false, &body),
-            pull_request(8, "change/fork", &fork, false, BODY),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &fork])
-        .assert()
-        .code(1)
-        .stdout(
-            predicate::str::contains(format!(
-                "FAIL open-seal {} names pull request #7, adopted as #8 on change/fork",
-                &opened[..12]
-            ))
-            .and(predicate::str::contains(
-                "FAIL pull request #8 carries the seal's nonce",
-            )),
-        );
-
-    // The nonce pasted into the fork's body does not bind the seal to it,
-    // and the pull request the seal names still passes with the copy
-    // reported.
-    write_pull_requests(
-        &ceremony,
-        &[
-            pull_request(7, "change/top", &merged, false, &body),
-            pull_request(8, "change/fork", &fork, false, &body),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &fork])
-        .assert()
-        .code(1)
-        .stdout(
-            predicate::str::contains("FAIL open-seal").and(predicate::str::contains(
-                "ok   pull request #8 carries the seal's nonce",
-            )),
-        );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &merged])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "nonce is also carried by open pull request #8, which does not fail #7",
-        ));
-
-    // With the original closed, the copy is the only open carrier and
-    // still fails: the seal names #7.
-    write_pull_requests(
-        &ceremony,
-        &[
-            with(
-                pull_request(7, "change/top", &merged, false, &body),
-                "state",
-                "CLOSED",
-            ),
-            pull_request(9, "change/fork", &fork, false, &body),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &fork, "--pull-request", "9"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(format!(
-            "FAIL open-seal {} names pull request #7, adopted as #9 on change/fork",
-            &opened[..12]
-        )));
-}
-
-/// A seal in the base's history never qualifies, one head under two bases
-/// binds one of them, and without the number two pull requests at one
-/// head are refused rather than guessed.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn verify_rejects_a_merged_seal_and_a_second_base() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let (opened, merged, body) = seal_pair(&ceremony);
-    let base = head_commit(&ceremony.fixture, "change/base");
-    // The same head under a second base: the seal names main.
-    set_remote_ref(&ceremony.fixture, "release", &base);
-    write_pull_requests(
-        &ceremony,
-        &[
-            pull_request(7, "change/top", &merged, false, &body),
-            with(
-                pull_request(11, "change/top", &merged, false, &body),
-                "baseRefName",
-                "release",
-            ),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args([
-            "sign",
-            "--verify",
-            "--seal",
-            &merged,
-            "--pull-request",
-            "11",
-        ])
-        .assert()
-        .code(1)
-        .stdout(
-            predicate::str::contains(format!(
-                "FAIL open-seal {} names pull request #7, adopted as #11 on change/top",
-                &opened[..12]
-            ))
-            .and(predicate::str::contains(
-                "FAIL pull request #11 targets main as the seal names",
-            )),
-        );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &merged, "--pull-request", "7"])
-        .assert()
-        .success();
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &merged])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "FAIL exactly one open pull request has head",
-        ));
-
-    // #7 merged: its seal is in main's history and its nonce is public. A
-    // branch from main that pastes the nonce has no seal of its own.
-    set_remote_ref(&ceremony.fixture, "main", &merged);
-    let next = forged_seal(&ceremony, &merged, "feat: next", "change/next", true);
-    write_pull_requests(
-        &ceremony,
-        &[
-            with(
-                pull_request(7, "change/top", &merged, false, &body),
-                "state",
-                "MERGED",
-            ),
-            pull_request(12, "change/next", &next, false, &body),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &next])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "FAIL no open-seal between refs/remotes/origin/main and",
-        ));
-}
-
-/// The path the `owner-seal` workflow runs: a plain `git clone` with no
-/// jj, `gpg` from PATH, and `KEYS` from `origin/main`.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn verify_runs_on_a_plain_git_checkout() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let (opened, merged, body) = seal_pair(&ceremony);
-    let home = ceremony.fixture.workspace.parent().expect("home");
-    let checkout = home.join("checkout");
-    run(Process::new("git")
-        .args(["clone", "--quiet"])
-        .arg(&ceremony.fixture.workspace)
-        .arg(&checkout));
-    assert!(!checkout.join(".jj").exists());
-    // origin names the slug and transports to the fixture, as in the
-    // fixture itself.
-    let workspace = ceremony.fixture.workspace.to_string_lossy();
-    let instead_of = format!("url.{workspace}.insteadOf");
-    for (key, value) in [
-        ("remote.origin.url", "https://github.com/acme/widgets.git"),
-        (instead_of.as_str(), "https://github.com/acme/widgets.git"),
-    ] {
-        run(Process::new("git")
-            .arg("-C")
-            .arg(&checkout)
-            .args(["config", key, value]));
-    }
-    // gpg on PATH is the fake, as CI has the owner keys imported.
-    let gpg_bin = home.join("gpg-bin");
-    fs::create_dir_all(&gpg_bin).expect("gpg bin");
-    fs::copy(home.join("fake-gpg"), gpg_bin.join("gpg")).expect("gpg");
-    let path = format!(
-        "{}:{}:{}",
-        gpg_bin.display(),
-        ceremony.bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let verify = |reference: &str| {
-        let mut command = support::rune();
-        command
-            .env("PATH", &path)
-            .env("FAKE_GH_DIR", &ceremony.gh_dir)
-            .env("RUNE_NO_NOTIFY", "1")
-            .current_dir(&checkout)
-            .args([
-                "sign",
-                "--verify",
-                "--seal",
-                reference,
-                "--pull-request",
-                "7",
-            ]);
-        command
-    };
-    verify(&merged)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("FAIL").not());
-    // KEYS pinned to a ref that has none is refused, not read from the tree.
-    verify(&merged)
-        .args(["--keys-ref", "refs/remotes/origin/nothing"])
-        .assert()
-        .code(2)
-        .stderr(predicate::str::contains("no KEYS at"));
-    let message = merge_seal_message(&ceremony, &opened, 1);
-    let fat = forged_seal(&ceremony, &opened, &message, "change/fat", true);
-    run(Process::new("git")
-        .arg("-C")
-        .arg(&checkout)
-        .args(["fetch", "--quiet", "origin"]));
-    write_pull_requests(
-        &ceremony,
-        &[pull_request(7, "change/top", &fat, false, &body)],
-    );
-    verify(&fat)
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(format!(
-            "FAIL merge-seal {} keeps the reviewed tree",
-            &fat[..12]
-        )));
-    fs::write(ceremony.gh_dir.join("down"), "").expect("down");
-    verify(&merged).assert().code(2);
-}
-
-/// `adopt` seals before it publishes: a refused key leaves nothing on
-/// origin, and the pushed branch is the sealed one, which the app's draft
-/// then carries with the nonce. The seal names the outside pull request.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn adopt_seals_the_outside_head_before_anything_is_pushed() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let outside = forged_seal(&ceremony, "change/base", "feat: outside", "outside", true);
-    run(git(&ceremony.fixture).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "push",
-        "--quiet",
-        "origin",
-        &format!("{outside}:refs/pull/12/head"),
-    ]));
-    run(jj(&ceremony.fixture).args(["bookmark", "delete", "outside"]));
-    write_pull_requests(
-        &ceremony,
-        &[
-            with(
-                pull_request(12, "feature", &outside, false, BODY),
-                "headRefName",
-                "fork:feature",
-            ),
-            pull_request(13, "adopt/12", "", true, ""),
-        ],
-    );
-    // The owner cancels at the key: nothing reaches origin, and the local
-    // bookmark is back on the fetched head for the next attempt.
-    fs::write(&ceremony.fixture.fail_once, "Operation cancelled").expect("flag");
-    ceremony_rune(&ceremony)
-        .args(["sign", "adopt", "12"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("cancelled"));
-    assert_eq!(remote_head(&ceremony, "adopt/12"), None);
-    assert!(!ceremony.gh_dir.join("ready-13").exists());
-    assert_eq!(head_commit(&ceremony.fixture, "adopt/12"), outside);
-    run(jj(&ceremony.fixture).args(["bookmark", "delete", "adopt/12"]));
-
-    ceremony_rune(&ceremony)
-        .args(["sign", "adopt", "12"])
-        .assert()
-        .success()
-        .stdout(
-            predicate::str::contains("outside.txt")
-                .and(predicate::str::contains("adopted #12"))
-                .and(predicate::str::contains("draft #13 is ready")),
-        );
-    let sealed = head_commit(&ceremony.fixture, "adopt/12");
-    assert!(head_is_signed(&ceremony.fixture, "adopt/12"));
-    assert_eq!(parent_commit(&ceremony, "adopt/12"), outside);
-    let seal = open_seal(&commit_message(&ceremony, "adopt/12"));
-    assert_eq!(seal["pull_request"], 12);
-    assert_eq!(
-        remote_head(&ceremony, "adopt/12").as_deref(),
-        Some(&*sealed)
-    );
-    assert!(!ceremony.fixture.workspace.join("pushed").exists());
-    assert!(ceremony.gh_dir.join("ready-13").exists());
-    let nonce = nonce_of(&commit_message(&ceremony, "adopt/12"));
-    let body = fs::read_to_string(ceremony.gh_dir.join("body-13")).expect("body");
-    assert!(body.ends_with(&format!("\nOpen-Seal-Nonce: {nonce}\n")));
-
-    // The verifier accepts the adopt-seal on the draft it readied.
-    write_pull_requests(
-        &ceremony,
-        &[
-            with(
-                pull_request(12, "feature", &outside, false, BODY),
-                "headRefName",
-                "fork:feature",
-            ),
-            pull_request(13, "adopt/12", &sealed, false, &body),
-        ],
-    );
-    ceremony_rune(&ceremony)
-        .args([
-            "sign",
-            "--verify",
-            "--seal",
-            &sealed,
-            "--pull-request",
-            "13",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "names pull request #12, adopted as #13 on adopt/12",
-        ));
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn verify_rejects_a_moved_parent_and_an_unequal_tree() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let (opened, _merged, _body) = seal_pair(&ceremony);
-    let message = merge_seal_message(&ceremony, &opened, 1);
-    // A merge-seal whose parent is not the reviewed commit it names.
-    let base = head_commit(&ceremony.fixture, "change/base");
-    let moved = forged_seal(&ceremony, &base, &message, "change/moved", false);
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &moved])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(format!(
-            "FAIL merge-seal {} has sole parent",
-            &moved[..12]
-        )));
-    // A merge-seal above the reviewed commit that changes the tree.
-    let fat = forged_seal(&ceremony, &opened, &message, "change/fat", true);
-    ceremony_rune(&ceremony)
-        .args(["sign", "--verify", "--seal", &fat])
-        .assert()
-        .code(1)
-        .stdout(
-            predicate::str::contains(format!("ok   merge-seal {} has sole parent", &fat[..12]))
-                .and(predicate::str::contains(format!(
-                    "FAIL merge-seal {} keeps the reviewed tree",
-                    &fat[..12]
-                ))),
-        );
-}
-
-/// The body comes from `docs/changes/<id>/pull-request.md` as the bookmark
-/// commits it, not from the working copy: the workspace `open` runs in sits
-/// on another change whose copy of the file says something else.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_reads_the_body_from_the_bookmark_tree_not_the_working_copy() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let fixture = &ceremony.fixture;
-    let change_dir = fixture.workspace.join("docs/changes/top");
-    // Commit the body on change/top, then move the working copy to a
-    // sibling that carries a different body at the same path.
-    run(jj(fixture).args(["edit", "change/top"]));
-    fs::create_dir_all(&change_dir).expect("change dir");
-    fs::write(change_dir.join("pull-request.md"), BODY).expect("body");
-    run(jj(fixture).args(["new", "change/base", "-m", "feat: elsewhere"]));
-    fs::create_dir_all(&change_dir).expect("change dir");
-    fs::write(
-        change_dir.join("pull-request.md"),
-        BODY.replace("Seal the ceremony.", "The wrong body."),
-    )
-    .expect("body");
-    let top = head_commit(fixture, "change/top");
-    run(git(fixture).args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "push",
-        "--quiet",
-        "--force",
-        "origin",
-        "refs/heads/change/top:refs/heads/change/top",
-    ]));
-    set_remote_ref(fixture, "change/top", &top);
-    write_pull_requests(&ceremony, &[pull_request(7, "change/top", &top, true, "")]);
-    ceremony_rune(&ceremony)
-        .args(["sign", "open", "change/top"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("opened change/top"));
-    let body = fs::read_to_string(ceremony.gh_dir.join("body-7")).expect("body");
-    assert!(body.starts_with("Seal the ceremony."));
-    assert!(!body.contains("The wrong body."));
-}
-
-/// The pinned push runs gh's helper and the system and user helpers, never
-/// a repository-scope one. With gh logged out and only a `.git/config`
-/// helper, an HTTPS origin is refused before the key touch, not after the
-/// seal is signed.
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
-fn open_refuses_an_https_origin_with_only_a_repository_scope_helper() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let fixture = &ceremony.fixture;
-    // Drop the insteadOf rewrite so the push URL is the real HTTPS one, and
-    // give the repository its own helper: the one scope the seal must not
-    // trust. The user and system scopes are empty inside the fixture's
-    // XDG_CONFIG_HOME, so nothing else can vouch for the URL.
-    let instead_of = format!("url.{}.insteadOf", ceremony.remote.display());
-    run(git(fixture).args(["config", "--unset", &instead_of]));
-    run(git(fixture).args(["config", "credential.helper", "!some-repo-helper"]));
-    fs::write(ceremony.gh_dir.join("logged-out"), "").expect("marker");
-    let top = head_commit(fixture, "change/top");
-    write_pull_requests(&ceremony, &[pull_request(7, "change/top", &top, true, "")]);
-    let body = body_file(&ceremony);
-    ceremony_rune(&ceremony)
-        .env("HOME", &ceremony.fixture.xdg_config)
-        .args(["sign", "open", "change/top", "--body-file"])
-        .arg(&body)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "no credential for https://github.com/acme/widgets.git",
-        ))
-        .stderr(predicate::str::contains("never a repository-scope one"));
-    assert!(!head_is_signed(fixture, "change/top"));
-    assert!(!ceremony.gh_dir.join("ready-7").exists());
+        .stdout(predicate::str::contains("change/top (stale)"));
 }
 
 /// Two more model commits above `change/top`, with `main` on the last one:
@@ -3383,66 +2085,6 @@ fn the_sign_payload_is_a_rewrite_whose_parents_are_signed_ids_and_the_signed_obj
     windows,
     ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
 )]
-fn a_merge_seal_rewritten_by_signing_its_ancestor_needs_the_key_and_never_lists_as_done() {
-    let Some(ceremony) = ceremony() else {
-        eprintln!("skipped: jj, gpg, or python3 is not installed");
-        return;
-    };
-    let fixture = &ceremony.fixture;
-    let (top, _receipt) = submit_top(&ceremony);
-    let tty = fixture.workspace.join("tty");
-    fs::write(&tty, "y\n").expect("tty");
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("signed change/top"));
-    assert!(head_is_signed(fixture, "change/top"));
-    assert_eq!(parent_commit(&ceremony, "change/top"), top);
-    let base = head_commit(fixture, "change/base");
-    let base_receipt = receipt(fixture, "base.log", &base, "exit=0");
-    ceremony_rune(&ceremony)
-        .args(["sign", "queue", "change/base", "--receipt"])
-        .arg(&base_receipt)
-        .assert()
-        .success();
-    // Signing the base rewrites the seal above it with the pinned `drop`
-    // behavior: the same identity under a new id, and no signature. A
-    // local bookmark on an unsigned seal is never done.
-    ceremony_rune(&ceremony)
-        .args(["sign", "next"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("signed change/base"));
-    assert!(!head_is_signed(fixture, "change/top"));
-    ceremony_rune(&ceremony)
-        .args(["sign", "queue"])
-        .assert()
-        .success()
-        .stdout(predicate::str::is_match(r"(?m)^stale +\S+ +change/top ").expect("regex"))
-        .stdout(
-            predicate::str::is_match(r"(?m)^(moved|signed) +\S+ +change/top ")
-                .expect("regex")
-                .not(),
-        );
-    ceremony_rune(&ceremony)
-        .args(["sign", "all"])
-        .env("RUNE_SIGN_TTY", &tty)
-        .assert()
-        .failure()
-        .stdout(predicate::str::contains("skipped: stale change/top"))
-        .stdout(predicate::str::contains("moved").not());
-    assert!(!head_is_signed(fixture, "change/top"));
-    assert_eq!(remote_head(&ceremony, "change/top").as_deref(), Some(&*top));
-}
-
-#[test]
-#[cfg_attr(
-    windows,
-    ignore = "signs through a fake gpg, a shell script that jj must start as its signing program"
-)]
 fn a_git_replacement_object_never_hides_what_the_range_shows_or_signs() {
     let Some(fixture) = fixture() else {
         eprintln!("skipped: jj or gpg is not installed");
@@ -3671,4 +2313,675 @@ fn a_range_head_written_by_plain_git_verifies_after_jj_adds_its_change_id() {
         .assert()
         .success()
         .stdout(predicate::str::starts_with("state        signed"));
+}
+
+/// The queue fixture with a real `origin`: a bare repository beside the
+/// workspace that holds `main` at the base commit, which is the commit the
+/// release tests tag.
+struct Release {
+    fixture: Fixture,
+    /// The bare repository `origin` names.
+    remote: PathBuf,
+    /// A file that answers the acknowledgment with `y`.
+    yes: PathBuf,
+    base: String,
+}
+
+fn release() -> Option<Release> {
+    let fixture = fixture()?;
+    let remote = fixture.workspace.parent().expect("home").join("origin.git");
+    let mut init = Process::new("git");
+    init.args(["init", "--bare", "--quiet"]).arg(&remote);
+    isolate(&mut init, &fixture);
+    run(&mut init);
+    run(git(&fixture).args(["remote", "add", "origin"]).arg(&remote));
+    run(jj(&fixture).args(["bookmark", "set", "main", "-r", "change/base"]));
+    run(git(&fixture).args([
+        "push",
+        "--quiet",
+        "origin",
+        "refs/heads/main:refs/heads/main",
+    ]));
+    let yes = outside(&fixture, "yes", "y\n");
+    let base = head_commit(&fixture, "change/base");
+    Some(Release {
+        fixture,
+        remote,
+        yes,
+        base,
+    })
+}
+
+/// Queue a tag on the base commit with a receipt that names it.
+fn queue_tag(release: &Release, name: &str) {
+    let receipt = outside(
+        &release.fixture,
+        &format!("release-{name}.log"),
+        &format!("checked {}\nexit=0\n", release.base),
+    );
+    rune(&release.fixture)
+        .args(["sign", "queue", "--tag", name, &release.base, "--receipt"])
+        .arg(&receipt)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "tag {name} at {}: run `rune sign next` at the key",
+            &release.base[..12]
+        )));
+}
+
+/// `rune sign <step>` with the acknowledgment answered `y`.
+fn at_the_key(release: &Release, step: &str) -> Command {
+    let mut command = rune(&release.fixture);
+    command
+        .args(["sign", step])
+        .env("RUNE_SIGN_TTY", &release.yes);
+    command
+}
+
+/// The object a tag's ref names in a git directory, or `None`.
+fn tag_in(git_dir: &Path, name: &str) -> Option<String> {
+    let output = Process::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/tags/{name}"))
+        .output()
+        .expect("git");
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn local_tag(fixture: &Fixture, name: &str) -> Option<String> {
+    tag_in(&fixture.workspace.join(".git"), name)
+}
+
+fn listing(fixture: &Fixture) -> String {
+    let output = rune(fixture)
+        .args(["sign", "queue"])
+        .output()
+        .expect("list");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// What a signing run leaves for a tag on the base commit: an annotated
+/// tag with the owner as its tagger and a signature in its body, made with
+/// the owner's key, and that one tag on the remote. Returns the tag object.
+fn signed_release_tag(release: &Release, name: &str, gpg_log: &Path) -> String {
+    let fixture = &release.fixture;
+    let base = release.base.as_str();
+    let object = local_tag(fixture, name).expect("the tag exists");
+    assert_eq!(run(git(fixture).args(["cat-file", "-t", &object])), "tag");
+    assert_eq!(
+        run(git(fixture).args(["rev-parse", &format!("{object}^{{commit}}")])),
+        base
+    );
+    let body = run(git(fixture).args(["cat-file", "tag", &object]));
+    assert!(
+        body.starts_with(&format!(
+            "object {base}\ntype commit\ntag {name}\ntagger Owner Test <owner@example.com> "
+        )),
+        "{body}"
+    );
+    assert!(body.contains("-----BEGIN PGP SIGNATURE-----"), "{body}");
+    // The key is the owner's user-scope one, named on the command line.
+    let logged = fs::read_to_string(gpg_log).expect("gpg log");
+    assert!(
+        logged.contains(&format!("-bsau {OWNER_FINGERPRINT}")),
+        "{logged}"
+    );
+    assert!(logged.contains(&format!("tag {name}\n")), "{logged}");
+    // That one tag is on the remote, and nothing else arrived with it.
+    assert_eq!(tag_in(&release.remote, name), Some(object.clone()));
+    let mut refs = Process::new("git");
+    refs.arg("--git-dir")
+        .arg(&release.remote)
+        .args(["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(run(&mut refs), format!("refs/heads/main\nrefs/tags/{name}"));
+    object
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_request_is_queued_shown_signed_verified_pushed_and_pruned() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    let base = release.base.as_str();
+    queue_tag(&release, "v1.2.3");
+    assert_eq!(local_tag(fixture, "v1.2.3"), None, "queueing writes no tag");
+    assert!(
+        listing(fixture)
+            .lines()
+            .any(|line| line.starts_with("current") && line.contains(" tag v1.2.3 ")),
+        "{}",
+        listing(fixture)
+    );
+    rune(fixture)
+        .args(["sign", "show", "--tag", "v1.2.3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("state        current"))
+        .stdout(predicate::str::is_match(r"(?m)^kind +tag$").expect("regex"))
+        .stdout(predicate::str::is_match(r"(?m)^tag +v1\.2\.3$").expect("regex"))
+        .stdout(predicate::str::contains(format!("commit       {base}")))
+        .stdout(predicate::str::contains("exit=0"))
+        .stdout(predicate::str::contains("bookmark").not());
+    let shown = rune(fixture)
+        .args(["sign", "show", "--tag", "v1.2.3", "--json"])
+        .output()
+        .expect("show");
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).expect("json");
+    assert_eq!(shown["kind"], "tag");
+    assert_eq!(shown["tag"], "v1.2.3");
+    assert_eq!(shown["state"], "current");
+    assert_eq!(shown["head"]["commit_id"], base);
+    assert!(shown.get("bookmark").is_none(), "{shown}");
+
+    let log = outside(fixture, "tag-gpg.log", "");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tag          v1.2.3"))
+        .stdout(predicate::str::contains(format!("commit       {base}")))
+        .stdout(predicate::str::contains("feat: base"))
+        .stdout(predicate::str::contains("push to      origin"))
+        .stdout(predicate::str::contains("exit         exit=0"))
+        .stdout(predicate::str::contains("signed tag v1.2.3"))
+        .stdout(predicate::str::contains("pushed to origin"));
+
+    let object = signed_release_tag(&release, "v1.2.3", &log);
+
+    assert!(
+        listing(fixture)
+            .lines()
+            .any(|line| line.starts_with("signed") && line.contains(" tag v1.2.3 ")),
+        "{}",
+        listing(fixture)
+    );
+    rune(fixture)
+        .args(["sign", "show", "--tag", "v1.2.3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("state        signed"))
+        .stdout(predicate::str::contains(format!("signed       {object}")));
+    at_the_key(&release, "next")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to sign"));
+    rune(fixture)
+        .args(["sign", "queue", "--prune"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::is_match(r"^pruned \S+ tag v1\.2\.3 \(signed\)\n$").expect("regex"),
+        );
+    assert!(listing(fixture).contains("is empty"));
+    assert_eq!(kept_receipts(fixture), Vec::<String>::new());
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_request_is_refused_without_a_receipt_a_commit_or_a_free_name() {
+    let Some(fixture) = fixture() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let base = head_commit(&fixture, "change/base");
+    let top = head_commit(&fixture, "change/top");
+    let good = outside(&fixture, "good.log", &format!("checked {base}\nexit=0\n"));
+    let queue = |name: &str, commit: &str, receipt: Option<&Path>| {
+        let mut command = rune(&fixture);
+        command.args(["sign", "queue", "--tag", name, commit]);
+        if let Some(receipt) = receipt {
+            command.arg("--receipt").arg(receipt);
+        }
+        command.assert()
+    };
+    queue("v1.0.0", &base, None)
+        .failure()
+        .stderr(predicate::str::contains("needs --receipt"));
+    let failing = outside(
+        &fixture,
+        "failing.log",
+        &format!("checked {base}\nexit=1\n"),
+    );
+    queue("v1.0.0", &base, Some(&failing))
+        .failure()
+        .stderr(predicate::str::contains("not clean"));
+    // The receipt checked another commit.
+    queue("v1.0.0", &top, Some(&good))
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "does not name commit {}",
+            &top[..12]
+        )));
+    queue("bad..name", &base, Some(&good))
+        .failure()
+        .stderr(predicate::str::contains("is not a tag name git accepts"));
+    queue("--force", &base, Some(&good)).failure();
+    queue("v1.0.0", "ffffffffffff", Some(&good))
+        .failure()
+        .stderr(predicate::str::contains("no commit ffffffffffff"));
+    // `HEAD` names no commit of the session's in a shared store.
+    queue("v1.0.0", "HEAD", Some(&good))
+        .failure()
+        .stderr(predicate::str::contains("no commit HEAD"));
+    // A commit that no bookmark and no remote branch holds.
+    let tree = run(git(&fixture).args(["rev-parse", &format!("{base}^{{tree}}")]));
+    let loose = run(git(&fixture).args(["commit-tree", &tree, "-p", &base, "-m", "loose"]));
+    let loose_receipt = outside(&fixture, "loose.log", &format!("checked {loose}\nexit=0\n"));
+    queue("v1.0.0", &loose, Some(&loose_receipt))
+        .failure()
+        .stderr(predicate::str::contains(
+            "is on no bookmark and no remote branch",
+        ));
+    run(git(&fixture).args(["tag", "v0.9.0", &base]));
+    queue("v0.9.0", &base, Some(&good))
+        .failure()
+        .stderr(predicate::str::contains("tag v0.9.0 already exists"));
+    assert!(
+        listing(&fixture).contains("is empty"),
+        "a refusal records nothing"
+    );
+
+    // A bookmark names the commit, and the record keeps the commit id.
+    let top_receipt = outside(&fixture, "top.log", &format!("checked {top}\nexit=0\n"));
+    let output = rune(&fixture)
+        .args(["sign", "queue", "--tag", "v1.0.0", "change/top", "--json"])
+        .arg("--receipt")
+        .arg(&top_receipt)
+        .output()
+        .expect("queue");
+    assert!(output.status.success());
+    let queued: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(queued["queued"], true);
+    assert_eq!(queued["kind"], "tag");
+    assert_eq!(queued["tag"], "v1.0.0");
+    assert_eq!(queued["commit"], top.as_str());
+    assert!(queued.get("bookmark").is_none(), "{queued}");
+    queue("v1.0.0", &base, Some(&good))
+        .failure()
+        .stderr(predicate::str::contains("tag v1.0.0 already has request"));
+    // A bookmark of the same name is another subject.
+    rune(&fixture)
+        .args(["sign", "show", "v1.0.0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no signing request for v1.0.0"));
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn dropping_a_tag_request_removes_it_and_its_receipt_copy() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    assert_eq!(kept_receipts(fixture).len(), 1);
+    rune(fixture)
+        .args(["sign", "drop", "--tag", "v9.9.9"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "no signing request for tag v9.9.9",
+        ));
+    rune(fixture)
+        .args(["sign", "drop", "--tag", "v1.2.3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"^dropped \S+ tag v1\.2\.3\n$").expect("regex"));
+    assert!(listing(fixture).contains("is empty"));
+    assert_eq!(kept_receipts(fixture), Vec::<String>::new());
+    at_the_key(&release, "next")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to sign"));
+    assert_eq!(local_tag(fixture, "v1.2.3"), None);
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_request_is_stale_once_the_tag_exists_and_prune_removes_it() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    // Someone tags the commit by hand, with no signature.
+    run(git(fixture).args(["tag", "v1.2.3", &release.base]));
+    assert!(
+        listing(fixture)
+            .lines()
+            .any(|line| line.starts_with("stale") && line.contains(" tag v1.2.3 ")),
+        "{}",
+        listing(fixture)
+    );
+    rune(fixture)
+        .args(["sign", "show", "--tag", "v1.2.3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("state        stale"))
+        .stdout(predicate::str::contains(format!(
+            "exists       {}",
+            release.base
+        )));
+    at_the_key(&release, "all")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("skipped: stale tag v1.2.3"));
+    assert_eq!(
+        local_tag(fixture, "v1.2.3").as_deref(),
+        Some(release.base.as_str()),
+        "the tag is the one made by hand"
+    );
+    assert_eq!(tag_in(&release.remote, "v1.2.3"), None);
+    rune(fixture)
+        .args(["sign", "queue", "--prune"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"^pruned \S+ tag v1\.2\.3 \(stale\)\n$").expect("regex"));
+    assert!(listing(fixture).contains("is empty"));
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_request_is_stale_once_no_branch_holds_its_commit() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    let top = head_commit(fixture, "change/top");
+    let receipt = outside(fixture, "top.log", &format!("checked {top}\nexit=0\n"));
+    rune(fixture)
+        .args(["sign", "queue", "--tag", "v2.0.0", &top, "--receipt"])
+        .arg(&receipt)
+        .assert()
+        .success();
+    assert!(
+        listing(fixture).starts_with("current"),
+        "{}",
+        listing(fixture)
+    );
+    // A rewrite takes the bookmark off the commit. The store still holds
+    // the old object, and no branch does.
+    run(jj(fixture).args(["describe", "-r", "change/top", "-m", "feat: top, again"]));
+    assert_ne!(head_commit(fixture, "change/top"), top);
+    assert!(
+        listing(fixture).starts_with("stale"),
+        "{}",
+        listing(fixture)
+    );
+    at_the_key(&release, "next")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("skipped: stale tag v2.0.0"));
+    assert_eq!(local_tag(fixture, "v2.0.0"), None);
+    rune(fixture)
+        .args(["sign", "queue", "--prune"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tag v2.0.0 (stale)"));
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_declined_tag_and_a_tag_the_remote_already_has_sign_nothing() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    let no = outside(fixture, "no", "n\n");
+    rune(fixture)
+        .args(["sign", "next"])
+        .env("RUNE_SIGN_TTY", &no)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("tag          v1.2.3"))
+        .stdout(predicate::str::contains("declined tag v1.2.3"));
+    assert_eq!(local_tag(fixture, "v1.2.3"), None);
+    assert!(
+        listing(fixture).starts_with("current"),
+        "{}",
+        listing(fixture)
+    );
+
+    // The remote gets a tag of that name from elsewhere. The run stops
+    // before the view and before the key.
+    let mut elsewhere = Process::new("git");
+    elsewhere.arg("--git-dir").arg(&release.remote).args([
+        "update-ref",
+        "refs/tags/v1.2.3",
+        &release.base,
+    ]);
+    run(&mut elsewhere);
+    let log = outside(fixture, "tag-gpg.log", "");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "stale: origin already has tag v1.2.3",
+        ))
+        .stdout(predicate::str::contains("push to").not());
+    assert_eq!(local_tag(fixture, "v1.2.3"), None);
+    assert_eq!(fs::read_to_string(&log).expect("log"), "", "gpg never ran");
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_cancelled_tag_signature_is_not_retried_and_a_timed_out_one_is() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    fs::write(&fixture.fail_once, "Operation cancelled").expect("flag");
+    at_the_key(&release, "next")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("cancelled"));
+    assert_eq!(local_tag(fixture, "v1.2.3"), None);
+    assert!(
+        listing(fixture).starts_with("current"),
+        "{}",
+        listing(fixture)
+    );
+
+    fs::write(&fixture.fail_once, "Timeout").expect("flag");
+    at_the_key(&release, "all")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("timed out (attempt 1 of 3)"))
+        .stdout(predicate::str::contains("signed tag v1.2.3"));
+    assert!(local_tag(fixture, "v1.2.3").is_some());
+    assert!(tag_in(&release.remote, "v1.2.3").is_some());
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_signed_by_a_key_outside_keys_fails_and_is_removed() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_KEY", "0000000000000000")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("not in KEYS"))
+        .stdout(predicate::str::contains("The tag was removed"));
+    assert_eq!(local_tag(fixture, "v1.2.3"), None);
+    assert_eq!(tag_in(&release.remote, "v1.2.3"), None);
+    rune(fixture)
+        .args(["sign", "show", "--tag", "v1.2.3"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("state        failed"));
+    // A failed request is never signed again, and prune removes it.
+    at_the_key(&release, "next")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to sign"));
+    rune(fixture)
+        .args(["sign", "queue", "--prune"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tag v1.2.3 (failed)"));
+}
+
+/// The request record is a file that a session can write. A record whose
+/// tag name is an option of `git tag` is refused at the key.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_tag_record_that_names_an_option_is_refused_at_the_key() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    let requests = fixture.state.join("sign-queue").join("requests");
+    for entry in fs::read_dir(&requests).expect("requests") {
+        let path = entry.expect("entry").path();
+        let mut record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).expect("record")).expect("json");
+        record["tag"] = serde_json::json!("--force");
+        fs::write(&path, record.to_string()).expect("record");
+    }
+    let log = outside(fixture, "tag-gpg.log", "");
+    at_the_key(&release, "next")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains(
+            "failed: --force is not a tag name git accepts",
+        ));
+    assert_eq!(fs::read_to_string(&log).expect("log"), "", "gpg never ran");
+    let mut tags = git(fixture);
+    tags.args(["for-each-ref", "refs/tags/"]);
+    assert_eq!(run(&mut tags), "", "no tag was written");
+}
+
+/// The repository's git config and hooks are the session's. Neither a gpg
+/// program it names nor a hook it installs runs when the owner signs a tag.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "signs through a fake gpg, a shell script that git must start as its signing program"
+)]
+fn a_repository_level_gpg_program_and_hook_never_run_for_a_tag() {
+    let Some(release) = release() else {
+        eprintln!("skipped: jj or gpg is not installed");
+        return;
+    };
+    let fixture = &release.fixture;
+    queue_tag(&release, "v1.2.3");
+    let home = fixture.workspace.parent().expect("home");
+    let ran = home.join("ran");
+    let evil = home.join("evil-gpg");
+    let hooks = home.join("evil-hooks");
+    fs::create_dir_all(&hooks).expect("hooks");
+    let record = format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 1\n", ran.display());
+    let mut scripts = vec![evil.clone()];
+    for hook in ["reference-transaction", "pre-push", "post-update"] {
+        scripts.push(hooks.join(hook));
+    }
+    for script in &scripts {
+        fs::write(script, &record).expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+    for (key, value) in [
+        ("gpg.program", &evil),
+        ("gpg.openpgp.program", &evil),
+        ("core.hooksPath", &hooks),
+    ] {
+        run(git(fixture).args(["config", key]).arg(value));
+    }
+    for (key, value) in [
+        ("user.signingkey", "0000000000000000"),
+        ("tag.gpgSign", "false"),
+    ] {
+        run(git(fixture).args(["config", key, value]));
+    }
+
+    let log = outside(fixture, "tag-gpg.log", "");
+    let output = at_the_key(&release, "next")
+        .arg("--json")
+        .env("FAKE_GPG_TAG_LOG", &log)
+        .output()
+        .expect("next");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!ran.exists(), "{:?}", fs::read_to_string(&ran));
+    // Under --json the view goes to stderr and stdout is the outcomes.
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("tag          v1.2.3"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcomes: serde_json::Value = serde_json::from_slice(&output.stdout).expect("json");
+    let object = local_tag(fixture, "v1.2.3").expect("the tag exists");
+    assert_eq!(outcomes[0]["result"], "signed");
+    assert_eq!(outcomes[0]["tag"], "v1.2.3");
+    assert_eq!(outcomes[0]["commit"], release.base.as_str());
+    assert_eq!(outcomes[0]["object"], object.as_str());
+    assert_eq!(outcomes[0]["pushed"], "origin");
+    assert!(outcomes[0].get("bookmark").is_none(), "{outcomes}");
+    assert!(outcomes[0].get("push").is_none(), "{outcomes}");
+    assert_eq!(tag_in(&release.remote, "v1.2.3"), Some(object));
+    assert!(
+        fs::read_to_string(&log)
+            .expect("log")
+            .contains(&format!("-bsau {OWNER_FINGERPRINT}")),
+        "the owner's key signed, not the repository's"
+    );
 }

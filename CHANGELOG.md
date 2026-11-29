@@ -17,6 +17,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `rune sign queue --tag <TAG> <COMMIT> --receipt <FILE>`, which queues a release tag for the owner's key.
+- Sign a queued tag at `rune sign next` and `rune sign all`, verify it against `KEYS`, and push it to `origin`.
+- Add `--tag <TAG>` to `rune sign show` and `rune sign drop`, which selects a tag request.
+
+### Changed
+
+- **Breaking:** Print the help for `rune sign` alone. It wrote a signed seal commit and pushed it.
+
+### Removed
+
+- **Breaking:** Remove `rune sign open`, `submit`, and `adopt`, and the `open` and `merge` request kinds. A pull request needs no seal.
+- **Breaking:** Remove `--seal`, `--pull-request`, and `--keys-ref` from `rune sign --verify`. It still checks one signature against `KEYS`.
+
 ### Fixed
 
 - Release the spec archive lock when a transaction ends. A child process of another thread could hold the lock, so an immediate retry failed.

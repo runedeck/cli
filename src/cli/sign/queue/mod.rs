@@ -1,18 +1,17 @@
-//! The signing queue: a session queues a validated head, the owner signs
-//! from the queue base first. Nothing here pushes.
+//! The signing queue: a session queues a validated head, a range, or a
+//! release tag, and the owner signs from the queue base first. A signed
+//! head or range is never pushed from here. A signed tag is, once it
+//! verifies.
 
 mod ceremony;
-pub(super) mod gh;
-mod ledger;
-mod open;
 pub(super) mod repo;
 mod shim;
 mod store;
+mod tag;
 #[cfg(test)]
 mod tests;
 
 use crate::cli::hook::run::visible;
-use crate::cli::sign::seal::{MergeSeal, Seal};
 use ceremony::Attempt;
 use repo::{Head, Repo, Signing, Verdict};
 use rune::error::{Error, ErrorKind};
@@ -23,12 +22,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-pub(crate) use open::{adopt, open, repo_slug};
 pub(crate) use shim::run as gpg_shim;
 pub(crate) use store::state_dir;
-use store::{Claim, Identity, Kind, RangeRequest, Receipt, Request, Status, Store};
+use store::{Claim, Identity, Kind, RangeRequest, Receipt, Request, Status, Store, Subject};
 
 const SIGN_ATTEMPTS: usize = 3;
+
+/// The remote whose protected branch carries `KEYS`, whose branches say
+/// what is published, and where a signed tag is pushed.
+const REMOTE: &str = "origin";
 
 /// The derived state of a request, computed from the live repository every
 /// time it is listed or signed; nothing but `signed` and `failed` is stored.
@@ -66,24 +68,45 @@ struct Live {
     repo: Option<Rc<Repo>>,
 }
 
+/// `rune sign queue`. `target` is the bookmark of a head or range request,
+/// and with `tag` it is the commit the tag goes on.
 pub(crate) fn queue(
-    bookmark: Option<&str>,
+    target: Option<&str>,
+    tag: Option<&str>,
     receipt: Option<&Path>,
     repository: Option<&Path>,
     prune: bool,
     range: bool,
     json: bool,
 ) -> Result<i32, Error> {
-    match bookmark {
-        Some(bookmark) if range => queue_range(bookmark, receipt, repository, json),
-        Some(bookmark) => queue_head(bookmark, receipt, repository, json),
-        None if range => Err(Error::new(
+    match (tag, target) {
+        (Some(tag), revision) => tag::queue(tag, revision, receipt, repository, json),
+        (None, Some(bookmark)) if range => queue_range(bookmark, receipt, repository, json),
+        (None, Some(bookmark)) => queue_head(bookmark, receipt, repository, json),
+        (None, None) if range => Err(Error::new(
             ErrorKind::Config,
             "--range needs the bookmark whose head ends the range",
         )),
-        None if prune => prune_requests(json),
-        None => list(json),
+        (None, None) if prune => prune_requests(json),
+        (None, None) => list(json),
     }
+}
+
+fn receipt_required() -> Error {
+    Error::new(
+        ErrorKind::Config,
+        "a signing request needs --receipt <FILE>: the check log that ends with the exit line",
+    )
+}
+
+/// The `KEYS` fingerprints from the protected branch as the remote has it,
+/// refreshed from the forge first when it answers.
+fn owner_keys(repo: &Repo) -> Result<Vec<String>, Error> {
+    let reference = repo.protected_ref(REMOTE)?;
+    if let Err(reason) = repo.refresh_protected(REMOTE, &reference) {
+        eprintln!("KEYS read from {reference} as last fetched: refresh failed ({reason})");
+    }
+    crate::cli::sign::keys_fingerprints_at(repo, &reference)
 }
 
 /// `rune sign queue <bookmark> --range`: one request for every commit a
@@ -96,12 +119,7 @@ fn queue_range(
     json: bool,
 ) -> Result<i32, Error> {
     let repo = Repo::open(&start_path(repository)?)?;
-    let receipt_path = receipt.ok_or_else(|| {
-        Error::new(
-            ErrorKind::Config,
-            "a signing request needs --receipt <FILE>: the check log that ends with the exit line",
-        )
-    })?;
+    let receipt_path = receipt.ok_or_else(receipt_required)?;
     let head = repo.head(bookmark)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Config,
@@ -109,7 +127,7 @@ fn queue_range(
         )
     })?;
     refuse_published_head(&repo, bookmark, &head.identity.commit_id)?;
-    let protected = repo.protected_ref("origin")?;
+    let protected = repo.protected_ref(REMOTE)?;
     let base = repo.rev_parse(&protected)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Config,
@@ -142,13 +160,12 @@ fn queue_range(
         requested_at: store::now(),
         status: Status::Queued,
         kind: Kind::Range,
-        open: None,
-        coverage: None,
         range: Some(RangeRequest {
             protected,
             base,
             commits: identities,
         }),
+        tag: None,
         signed_commit: None,
         claim: None,
         failure: None,
@@ -165,7 +182,7 @@ fn queue_head(
     json: bool,
 ) -> Result<i32, Error> {
     let repo = Repo::open(&start_path(repository)?)?;
-    let (head, receipt) = qualify_head(&repo, bookmark, receipt, Kind::Head)?;
+    let (head, receipt) = qualify_head(&repo, bookmark, receipt)?;
     let request = Request {
         id: store::new_request_id(&repo.key(), bookmark),
         repository: repo.key(),
@@ -176,9 +193,8 @@ fn queue_head(
         requested_at: store::now(),
         status: Status::Queued,
         kind: Kind::Head,
-        open: None,
-        coverage: None,
         range: None,
+        tag: None,
         signed_commit: None,
         claim: None,
         failure: None,
@@ -186,115 +202,22 @@ fn queue_head(
     record_request(&repo, &request, json)
 }
 
-/// `rune sign submit <bookmark>`: admission to the merge-seal. Beyond the
-/// receipt, the ledger the controller published on the pull request must
-/// clear the head at its current generation.
-pub(crate) fn submit(
-    bookmark: &str,
-    receipt: Option<&Path>,
-    repository: Option<&Path>,
-    json: bool,
-) -> Result<i32, Error> {
-    let repo = Repo::open(&start_path(repository)?)?;
-    let (head, receipt) = qualify_head(&repo, bookmark, receipt, Kind::Merge)?;
-    let slug = open::repo_slug(&repo, "origin")?;
-    let mut pull_requests = gh::open_pull_requests(&slug, Some(bookmark))?;
-    let pull_request = match pull_requests.len() {
-        1 => pull_requests.remove(0),
-        0 => {
-            return Err(Error::new(
-                ErrorKind::Config,
-                format!("no open pull request has head {bookmark}"),
-            ));
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorKind::Config,
-                format!(
-                    "{} open pull requests have head {bookmark}",
-                    pull_requests.len()
-                ),
-            ));
-        }
-    };
-    if pull_request.is_draft {
-        return Err(Error::new(
-            ErrorKind::Config,
-            format!(
-                "pull request #{} is a draft: run `rune sign open {bookmark}` first",
-                pull_request.number
-            ),
-        ));
-    }
-    let (line, ledger) = ledger::fetch(&slug, &head.identity.commit_id)?.ok_or_else(|| {
-        Error::new(
-            ErrorKind::Config,
-            format!(
-                "head {} has no ledger from {}: wait for the controller",
-                &head.identity.commit_id[..12],
-                gh::CONTROLLER_APP
-            ),
-        )
-    })?;
-    let checks = gh::required_checks(&slug, pull_request.number)?;
-    let coverage = ledger::admit(
-        &ledger,
-        &line,
-        &slug,
-        pull_request.number,
-        &pull_request.base_ref_name,
-        &head.identity.commit_id,
-        &checks,
-    )
-    .map_err(|reason| {
-        Error::new(
-            ErrorKind::Config,
-            format!("{bookmark} is refused: {reason}"),
-        )
-    })?;
-    let request = Request {
-        id: store::new_request_id(&repo.key(), bookmark),
-        repository: repo.key(),
-        workspace: repo.workspace.to_string_lossy().into_owned(),
-        bookmark: bookmark.to_string(),
-        head: head.identity,
-        receipt: Some(receipt),
-        requested_at: store::now(),
-        status: Status::Queued,
-        kind: Kind::Merge,
-        open: None,
-        coverage: Some(coverage),
-        range: None,
-        signed_commit: None,
-        claim: None,
-        failure: None,
-    };
-    record_request(&repo, &request, json)
-}
-
-/// The receipt and the head every request needs: the bookmark exists, is
-/// unsigned, and the receipt names it with a passing exit line.
+/// The receipt and the head a head request needs: the bookmark exists, is
+/// unsigned and unpublished, and the receipt names it with a passing exit
+/// line.
 fn qualify_head(
     repo: &Repo,
     bookmark: &str,
     receipt: Option<&Path>,
-    kind: Kind,
 ) -> Result<(Head, Receipt), Error> {
-    let receipt_path = receipt.ok_or_else(|| {
-        Error::new(
-            ErrorKind::Config,
-            "a signing request needs --receipt <FILE>: the check log that ends with the exit line",
-        )
-    })?;
+    let receipt_path = receipt.ok_or_else(receipt_required)?;
     let head = repo.head(bookmark)?.ok_or_else(|| {
         Error::new(
             ErrorKind::Config,
             format!("no bookmark {bookmark} in {}", repo.workspace.display()),
         )
     })?;
-    // A merge-seal is a new commit above the reviewed head, so that head
-    // may carry the owner's open-seal already. Signing in place may not.
-    if head.signed && kind == Kind::Head {
+    if head.signed {
         return Err(Error::new(
             ErrorKind::Config,
             format!(
@@ -306,16 +229,14 @@ fn qualify_head(
     // Signing in place rewrites the commit. A head the remote already
     // holds can only be re-signed as a force-push of a published tip, and
     // jj marks it immutable for the same reason. Sign first, push second.
-    if kind == Kind::Head {
-        refuse_published_head(repo, bookmark, &head.identity.commit_id)?;
-    }
+    refuse_published_head(repo, bookmark, &head.identity.commit_id)?;
     let receipt = qualify_receipt(receipt_path, &head.identity.commit_id)?;
     Ok((head, receipt))
 }
 
 /// The head is unpublished: `origin/<bookmark>` neither is it nor contains it.
 fn refuse_published_head(repo: &Repo, bookmark: &str, commit: &str) -> Result<(), Error> {
-    let remote = "origin";
+    let remote = REMOTE;
     let Some(published) = repo.remote_head(remote, bookmark)? else {
         return Ok(());
     };
@@ -338,16 +259,17 @@ fn record_request(repo: &Repo, request: &Request, json: bool) -> Result<i32, Err
     // duplicate check, and no signer is between its checks and its record.
     let _lock = store.lock_repository(&repo.key())?;
     let live = observe(&store)?;
+    let subject = request.subject();
     for existing in &live {
         if existing.request.repository == repo.key()
-            && existing.request.bookmark == request.bookmark
+            && existing.request.subject() == subject
             && derive(existing, &live)? != State::Stale
         {
             return Err(Error::new(
                 ErrorKind::Config,
                 format!(
-                    "{} already has request {}: drop it or let it go stale",
-                    request.bookmark, existing.request.id
+                    "{subject} already has request {}: drop it or let it go stale",
+                    existing.request.id
                 ),
             ));
         }
@@ -361,50 +283,31 @@ fn record_request(repo: &Repo, request: &Request, json: bool) -> Result<i32, Err
     }
     let request = &request;
     store.save(request)?;
-    let coverage = request
-        .coverage
-        .as_ref()
-        .map(|coverage| coverage.verdict.clone());
     let commits = request.range.as_ref().map(|range| range.commits.len());
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "queued": true,
-                "kind": request.kind,
-                "id": request.id,
-                "bookmark": request.bookmark,
-                "commit": request.head.commit_id,
-                "coverage": coverage,
-                "commits": commits,
-                "next": "rune sign next",
-            })
-        );
-    } else {
-        match (coverage, commits) {
-            (_, Some(commits)) => println!(
-                "queued {} {} at {} ({commits} commits): run `rune sign next` at the key",
-                request.id,
-                request.bookmark,
-                short(&request.head.commit_id)
-            ),
-            (Some(coverage), None) => println!(
-                "queued {} {} at {} ({coverage}): run `rune sign next` at the key",
-                request.id,
-                request.bookmark,
-                short(&request.head.commit_id)
-            ),
-            (None, None) => println!(
-                "queued {} {} at {}: run `rune sign next` at the key",
-                request.id,
-                request.bookmark,
-                short(&request.head.commit_id)
-            ),
+        let mut queued = serde_json::json!({
+            "queued": true,
+            "kind": request.kind,
+            "id": request.id,
+            "commit": request.head.commit_id,
+            "commits": commits,
+            "next": "rune sign next",
+        });
+        match subject {
+            Subject::Bookmark(bookmark) => queued["bookmark"] = bookmark.into(),
+            Subject::Tag(tag) => queued["tag"] = tag.into(),
         }
+        println!("{queued}");
+    } else {
+        let size = commits.map_or_else(String::new, |commits| format!(" ({commits} commits)"));
+        println!(
+            "queued {} {subject} at {}{size}: run `rune sign next` at the key",
+            request.id,
+            short(&request.head.commit_id)
+        );
     }
     notify(&format!(
-        "{} needs your signature: run rune sign next",
-        request.bookmark
+        "{subject} needs your signature: run rune sign next"
     ));
     Ok(0)
 }
@@ -482,12 +385,7 @@ pub(crate) fn names_commit(body: &str, commit_id: &str) -> bool {
 /// has only the session's file.
 fn receipt_still_holds(request: &Request) -> Result<(), String> {
     let Some(receipt) = &request.receipt else {
-        return match request.kind {
-            Kind::Open => Ok(()),
-            Kind::Head | Kind::Merge | Kind::Range => {
-                Err("the request records no receipt".to_string())
-            }
-        };
+        return Err("the request records no receipt".to_string());
     };
     let named = Path::new(&receipt.path);
     let evidence = match receipt.copy.as_deref() {
@@ -568,12 +466,23 @@ fn list(json: bool) -> Result<i32, Error> {
             "{:<8} {} {:<28} {} {}",
             state_label(*state),
             entry.request.id,
-            entry.request.bookmark,
+            visible(&entry.request.subject().to_string(), false),
             short(&entry.request.head.commit_id),
             entry.request.workspace
         );
     }
     Ok(0)
+}
+
+/// What a request is about, as the repository has it now: the head of its
+/// bookmark, or the commit a tag request names while a branch still holds
+/// it. Nothing for a record of a kind this version does not sign.
+fn observe_head(repo: &Repo, request: &Request) -> Result<Option<Head>, Error> {
+    match request.kind {
+        Kind::Head | Kind::Range => repo.head(&request.bookmark),
+        Kind::Tag => repo.tag_commit(&request.head.commit_id),
+        Kind::Retired => Ok(None),
+    }
 }
 
 /// Removal happens under each repository's lock, with the request and its
@@ -595,7 +504,7 @@ fn prune_requests(json: bool) -> Result<i32, Error> {
             continue;
         };
         let head = match &entry.repo {
-            Some(repo) => repo.head(&request.bookmark)?,
+            Some(repo) => observe_head(repo, &request)?,
             None => None,
         };
         let fresh = Live {
@@ -611,7 +520,7 @@ fn prune_requests(json: bool) -> Result<i32, Error> {
             store.remove(&fresh.request.id)?;
             removed.push((
                 fresh.request.id.clone(),
-                fresh.request.bookmark.clone(),
+                fresh.request.subject().to_string(),
                 state,
             ));
         }
@@ -622,22 +531,26 @@ fn prune_requests(json: bool) -> Result<i32, Error> {
             serde_json::to_string(&removed).unwrap_or_else(|_| "[]".to_string())
         );
     } else {
-        for (id, bookmark, state) in &removed {
-            println!("pruned {id} {bookmark} ({})", state_label(*state));
+        for (id, subject, state) in &removed {
+            println!("pruned {id} {subject} ({})", state_label(*state));
         }
     }
     Ok(0)
 }
 
-pub(crate) fn show(
-    bookmark: Option<&str>,
-    id: Option<&str>,
-    repository: Option<&Path>,
-    json: bool,
-) -> Result<i32, Error> {
+/// How `show` and `drop` name one request: by its id, or by its bookmark
+/// or tag in the repository of the caller.
+pub(crate) struct Selector<'a> {
+    pub bookmark: Option<&'a str>,
+    pub tag: Option<&'a str>,
+    pub id: Option<&'a str>,
+    pub repository: Option<&'a Path>,
+}
+
+pub(crate) fn show(selector: &Selector<'_>, json: bool) -> Result<i32, Error> {
     let store = Store::open()?;
     let live = observe(&store)?;
-    let entry = find_request(&live, bookmark, id, repository)?;
+    let entry = find_request(&live, selector)?;
     let state = derive(entry, &live)?;
     let request = &entry.request;
     if json {
@@ -653,7 +566,19 @@ pub(crate) fn show(
         println!("{:<12} {}", "state", state_label(state));
         println!("{:<12} {}", "kind", kind_label(request.kind));
         println!("{:<12} {}", "id", request.id);
-        println!("{:<12} {}", "bookmark", shown(&request.bookmark));
+        match request.subject() {
+            Subject::Bookmark(bookmark) => println!("{:<12} {}", "bookmark", shown(bookmark)),
+            Subject::Tag(tag) => {
+                println!("{:<12} {}", "tag", shown(tag));
+                // Why a queued tag request is stale, when the tag is why.
+                if request.status == Status::Queued
+                    && let Some(repo) = &entry.repo
+                    && let Some(object) = repo.tag_object(tag)?
+                {
+                    println!("{:<12} {object}", "exists");
+                }
+            }
+        }
         println!("{:<12} {}", "workspace", shown(&request.workspace));
         println!("{:<12} {}", "repository", shown(&request.repository));
         println!("{:<12} {}", "commit", request.head.commit_id);
@@ -665,34 +590,6 @@ pub(crate) fn show(
                 println!("{:<12} {}", "kept", shown(copy));
             }
             println!("{:<12} {}", "exit", shown(&receipt.exit_line));
-        }
-        if let Some(open) = &request.open {
-            println!(
-                "{:<12} #{} on {}",
-                "pull",
-                open.pull_request,
-                shown(&open.repo)
-            );
-            println!("{:<12} {}", "base", shown(&open.base));
-        }
-        if let Some(coverage) = &request.coverage {
-            println!(
-                "{:<12} #{} on {}",
-                "pull",
-                coverage.pull_request,
-                shown(&coverage.repo)
-            );
-            println!("{:<12} {}", "reviewed", coverage.reviewed_sha);
-            println!("{:<12} {}", "generation", coverage.generation);
-            match &coverage.reason {
-                Some(reason) => println!(
-                    "{:<12} {} ({})",
-                    "coverage",
-                    shown(&coverage.verdict),
-                    shown(reason)
-                ),
-                None => println!("{:<12} {}", "coverage", shown(&coverage.verdict)),
-            }
         }
         if let Some(range) = &request.range {
             // The live range when the bookmark still ends one, so the owner
@@ -716,14 +613,10 @@ pub(crate) fn show(
     Ok(0)
 }
 
-pub(crate) fn drop(
-    bookmark: Option<&str>,
-    id: Option<&str>,
-    repository: Option<&Path>,
-) -> Result<i32, Error> {
+pub(crate) fn drop(selector: &Selector<'_>) -> Result<i32, Error> {
     let store = Store::open()?;
     let live = observe(&store)?;
-    let entry = find_request(&live, bookmark, id, repository)?;
+    let entry = find_request(&live, selector)?;
     // The repository lock keeps a signer from claiming it meanwhile.
     let _lock = store.lock_repository(&entry.request.repository)?;
     let request = store.load(&entry.request.id)?;
@@ -734,31 +627,34 @@ pub(crate) fn drop(
         ));
     }
     store.remove(&request.id)?;
-    println!("dropped {} {}", request.id, request.bookmark);
+    println!("dropped {} {}", request.id, request.subject());
     Ok(0)
 }
 
-fn find_request<'a>(
-    live: &'a [Live],
-    bookmark: Option<&str>,
-    id: Option<&str>,
-    repository: Option<&Path>,
-) -> Result<&'a Live, Error> {
-    if let Some(id) = id {
+fn find_request<'a>(live: &'a [Live], selector: &Selector<'_>) -> Result<&'a Live, Error> {
+    if let Some(id) = selector.id {
         return live
             .iter()
             .find(|entry| entry.request.id == id)
             .ok_or_else(|| Error::new(ErrorKind::Config, format!("no signing request {id}")));
     }
-    let bookmark = bookmark
-        .ok_or_else(|| Error::new(ErrorKind::Config, "name a bookmark or pass --id <REQUEST>"))?;
-    let key = Repo::open(&start_path(repository)?)?.key();
+    let subject = match (selector.tag, selector.bookmark) {
+        (Some(tag), _) => Subject::Tag(tag),
+        (None, Some(bookmark)) => Subject::Bookmark(bookmark),
+        (None, None) => {
+            return Err(Error::new(
+                ErrorKind::Config,
+                "name a bookmark, or pass --tag <TAG> or --id <REQUEST>",
+            ));
+        }
+    };
+    let key = Repo::open(&start_path(selector.repository)?)?.key();
     live.iter()
-        .find(|entry| entry.request.bookmark == bookmark && entry.request.repository == key)
+        .find(|entry| entry.request.subject() == subject && entry.request.repository == key)
         .ok_or_else(|| {
             Error::new(
                 ErrorKind::Config,
-                format!("no signing request for {bookmark} in this repository"),
+                format!("no signing request for {subject} in this repository"),
             )
         })
 }
@@ -774,41 +670,88 @@ pub(crate) fn all(json: bool) -> Result<i32, Error> {
 #[derive(Serialize)]
 struct Outcome {
     id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     bookmark: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
+    /// The bookmark, or `tag <name>`, as the text lines print it.
+    #[serde(skip)]
+    subject: String,
     result: String,
+    /// The signed commit, or for a tag the commit the tag is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<String>,
-    /// The publication step that follows a signed head. The queue never
-    /// pushes; the owner does, and this is the exact command.
+    /// The signed tag object of a tag request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object: Option<String>,
+    /// The publication step that follows a signed head or range. The
+    /// queue never pushes those; the owner does, and this is the exact
+    /// command.
     #[serde(skip_serializing_if = "Option::is_none")]
     push: Option<String>,
+    /// The remote a signed tag was pushed to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pushed: Option<String>,
 }
 
 impl Outcome {
-    fn skipped(request: &Request, state: State) -> Self {
+    /// An outcome that signed nothing.
+    fn of(request: &Request, result: String) -> Self {
         Self {
             id: request.id.clone(),
             bookmark: request.bookmark.clone(),
-            result: format!("skipped: {}", state_label(state)),
+            tag: match request.subject() {
+                Subject::Tag(tag) => Some(tag.to_string()),
+                Subject::Bookmark(_) => None,
+            },
+            subject: request.subject().to_string(),
+            result,
             commit: None,
+            object: None,
             push: None,
+            pushed: None,
         }
     }
 
-    /// A signed request whose bookmark moved on: done, nothing to sign,
-    /// and nothing to fail over.
+    fn skipped(request: &Request, state: State) -> Self {
+        Self::of(request, format!("skipped: {}", state_label(state)))
+    }
+
+    /// A signed request whose bookmark or tag moved on: done, nothing to
+    /// sign, and nothing to fail over.
     fn moved(request: &Request) -> Self {
         let signed = request.signed_commit.as_deref().unwrap_or_default();
-        Self {
-            id: request.id.clone(),
-            bookmark: request.bookmark.clone(),
-            result: format!(
-                "skipped: moved: signed at {}, the bookmark moved since",
+        let what = match request.subject() {
+            Subject::Bookmark(_) => "bookmark",
+            Subject::Tag(_) => "tag",
+        };
+        Self::of(
+            request,
+            format!(
+                "skipped: moved: signed at {}, the {what} moved since",
                 short(signed)
             ),
-            commit: None,
-            push: None,
+        )
+    }
+
+    /// A signed request. `signed` is the commit of a head or a range, and
+    /// the tag object of a tag, which is pushed already.
+    fn signed(request: &Request, signed: String) -> Self {
+        let mut outcome = Self::of(request, "signed".to_string());
+        match request.subject() {
+            Subject::Bookmark(bookmark) => {
+                outcome.commit = Some(signed);
+                outcome.push = Some(format!(
+                    "jj git push --remote {REMOTE} --bookmark {bookmark}"
+                ));
+            }
+            Subject::Tag(_) => {
+                outcome.commit = Some(request.head.commit_id.clone());
+                outcome.object = Some(signed);
+                outcome.pushed = Some(REMOTE.to_string());
+            }
         }
+        outcome
     }
 
     fn attempted(&self) -> bool {
@@ -859,9 +802,10 @@ fn sign_requests(every: bool, json: bool) -> Result<i32, Error> {
         };
         // Observe this request again: signing an ancestor rewrote its head
         // since the list was built.
+        let request = store.load(&entry.request.id)?;
         let fresh = Live {
-            request: store.load(&entry.request.id)?,
-            head: repo.head(&entry.request.bookmark)?,
+            head: observe_head(repo, &request)?,
+            request,
             repo: Some(Rc::clone(repo)),
         };
         let state = derive(&fresh, &live)?;
@@ -913,16 +857,21 @@ fn sign_requests(every: bool, json: bool) -> Result<i32, Error> {
         println!("nothing to sign in {}", store.root().display());
     } else {
         for outcome in &outcomes {
-            match &outcome.commit {
-                Some(commit) => println!("{} {} {}", outcome.result, outcome.bookmark, commit),
-                None => println!("{} {}", outcome.result, outcome.bookmark),
+            match outcome.object.as_ref().or(outcome.commit.as_ref()) {
+                Some(signed) => println!("{} {} {}", outcome.result, outcome.subject, signed),
+                None => println!("{} {}", outcome.result, outcome.subject),
             }
             if let Some(push) = &outcome.push {
                 println!("   publish with: {push}");
             }
+            if let Some(remote) = &outcome.pushed {
+                println!("   pushed to {remote}");
+            }
         }
         if moved {
-            println!("prune signed requests whose bookmark moved with `rune sign queue --prune`");
+            println!(
+                "prune signed requests whose bookmark or tag moved with `rune sign queue --prune`"
+            );
         }
     }
     Ok(i32::from(failed))
@@ -962,7 +911,11 @@ fn sign_one(store: &Store, live: Live, signing: &Signing, json: bool) -> Result<
         return record_failure(store, request, "workspace is gone");
     };
     let Some(head) = head else {
-        return record_failure(store, request, "bookmark vanished before signing");
+        let reason = match request.kind {
+            Kind::Tag => "the commit vanished before signing",
+            Kind::Head | Kind::Range | Kind::Retired => "bookmark vanished before signing",
+        };
+        return record_failure(store, request, reason);
     };
     if let Err(reason) = receipt_still_holds(&request) {
         return record_failure(store, request, &reason);
@@ -979,12 +932,7 @@ fn sign_one(store: &Store, live: Live, signing: &Signing, json: bool) -> Result<
         commit: Some(observed.clone()),
     });
     store.save(&request)?;
-    let keys = open::owner_keys(&repo)?;
-    let live = Live {
-        request: request.clone(),
-        head: Some(head),
-        repo: Some(Rc::clone(&repo)),
-    };
+    let keys = owner_keys(&repo)?;
     let attempt = match request.kind {
         Kind::Head => {
             match ceremony::sign_with_retry(
@@ -1002,88 +950,31 @@ fn sign_one(store: &Store, live: Live, signing: &Signing, json: bool) -> Result<
                 Err(attempt) => attempt,
             }
         }
-        Kind::Open => open::complete_from_queue(&repo, &live, signing, &keys, json)?,
-        Kind::Merge => merge_seal(&repo, &live, signing, &keys, json)?,
         Kind::Range => sign_range(&repo, &request, &observed, signing, &keys, json)?,
+        Kind::Tag => tag::sign(&repo, &request, signing, &keys, json)?,
+        Kind::Retired => {
+            Attempt::Failed("this version of rune signs no request of that kind".to_string())
+        }
     };
     let outcome = match attempt {
-        Attempt::Signed(commit) => {
+        Attempt::Signed(signed) => {
             request.status = Status::Signed;
-            request.signed_commit = Some(commit.clone());
+            request.signed_commit = Some(signed.clone());
             request.claim = None;
             store.save(&request)?;
-            let push = matches!(request.kind, Kind::Head | Kind::Range).then(|| {
-                format!(
-                    "jj git push --remote origin --bookmark {}",
-                    request.bookmark
-                )
-            });
-            Outcome {
-                id: request.id.clone(),
-                bookmark: request.bookmark.clone(),
-                result: "signed".to_string(),
-                commit: Some(commit),
-                push,
-            }
+            Outcome::signed(&request, signed)
         }
         Attempt::Failed(reason) => record_failure(store, request, &reason)?,
         Attempt::NotSigned(reason) => {
             request.claim = None;
             store.save(&request)?;
-            Outcome {
-                id: request.id.clone(),
-                bookmark: request.bookmark.clone(),
-                result: reason,
-                commit: None,
-                push: None,
-            }
+            Outcome::of(&request, reason)
         }
     };
     if outcome.result == "signed" {
-        notify(&format!("{} signed", outcome.bookmark));
+        notify(&format!("{} signed", outcome.subject));
     }
     Ok(outcome)
-}
-
-/// `next` on a `merge` request: the owner acknowledges the view, then the
-/// merge-seal is written above the reviewed head. Nothing pushes.
-fn merge_seal(
-    repo: &Repo,
-    live: &Live,
-    signing: &Signing,
-    keys: &[String],
-    json: bool,
-) -> Result<Attempt, Error> {
-    let request = &live.request;
-    let Some(coverage) = &request.coverage else {
-        return Ok(Attempt::Failed(
-            "the request records no coverage".to_string(),
-        ));
-    };
-    ceremony::show(json, &ceremony::view(repo, request, &coverage.base)?);
-    if !ceremony::acknowledge(&format!(
-        "sign the merge-seal for {} at {} generation {}?",
-        request.bookmark,
-        short(&coverage.reviewed_sha),
-        coverage.generation
-    ))? {
-        return Ok(Attempt::NotSigned("declined".to_string()));
-    }
-    let seal = MergeSeal {
-        reviewed_sha: coverage.reviewed_sha.clone(),
-        generation: coverage.generation,
-        digest: coverage.digest.clone(),
-    };
-    let message = seal.message();
-    ceremony::seal_above(
-        repo,
-        &request.bookmark,
-        &coverage.reviewed_sha,
-        &Seal::Merge(seal),
-        &message,
-        signing,
-        keys,
-    )
 }
 
 /// `next` on a `range` request: the protected branch must still be where
@@ -1275,13 +1166,7 @@ fn record_failure(store: &Store, mut request: Request, reason: &str) -> Result<O
     request.failure = Some(reason.to_string());
     request.claim = None;
     store.save(&request)?;
-    Ok(Outcome {
-        id: request.id.clone(),
-        bookmark: request.bookmark.clone(),
-        result: format!("failed: {reason}"),
-        commit: None,
-        push: None,
-    })
+    Ok(Outcome::of(&request, format!("failed: {reason}")))
 }
 
 /// A queued request whose head carries a signature the queue never wrote:
@@ -1301,11 +1186,11 @@ fn record_signed_head(store: &Store, live: Live, signing: &Signing) -> Result<Ou
         return record_failure(store, request, "bookmark vanished before recording");
     };
     if request.kind != Kind::Head {
-        // A seal is written by the queue alone: a signature that appeared
-        // on an open or merge request's head came from elsewhere.
+        // Only a head request derives as unverified. A range is checked
+        // commit by commit at the key, and a tag request signs no commit.
         return record_failure(store, request, "the head was signed outside the queue");
     }
-    let keys = open::owner_keys(&repo)?;
+    let keys = owner_keys(&repo)?;
     if let Err(reason) = owner_signature(&repo, &head.identity.commit_id, signing, &keys)? {
         return record_failure(store, request, &reason);
     }
@@ -1313,13 +1198,9 @@ fn record_signed_head(store: &Store, live: Live, signing: &Signing) -> Result<Ou
     request.signed_commit = Some(head.identity.commit_id.clone());
     request.claim = None;
     store.save(&request)?;
-    Ok(Outcome {
-        id: request.id.clone(),
-        bookmark: request.bookmark.clone(),
-        result: "signed".to_string(),
-        commit: Some(head.identity.commit_id),
-        push: None,
-    })
+    let mut outcome = Outcome::of(&request, "signed".to_string());
+    outcome.commit = Some(head.identity.commit_id);
+    Ok(outcome)
 }
 
 /// After signing, the bookmark must point at a commit that keeps the
@@ -1359,7 +1240,13 @@ pub(crate) fn owner_signature(
     signing: &Signing,
     keys: &[String],
 ) -> Result<Result<(), String>, Error> {
-    Ok(match repo.verify(commit, signing)? {
+    Ok(key_in_keys(repo.verify(commit, signing)?, keys))
+}
+
+/// A verdict holds when gpg accepts the signature and `KEYS` publishes one
+/// of its fingerprints.
+fn key_in_keys(verdict: Verdict, keys: &[String]) -> Result<(), String> {
+    match verdict {
         Verdict::Good(fingerprints) if fingerprints.iter().any(|print| keys.contains(print)) => {
             Ok(())
         }
@@ -1368,7 +1255,7 @@ pub(crate) fn owner_signature(
             fingerprints.last().map_or("", String::as_str)
         )),
         Verdict::Rejected(status) => Err(format!("signature rejected: {status}")),
-    })
+    }
 }
 
 pub(crate) fn identity_matches(request: &Request, head: &Head) -> bool {
@@ -1389,27 +1276,27 @@ pub(crate) fn identities_match(recorded: &Identity, live: &Identity) -> bool {
 /// The live head is the recorded one, by the rules of the request's kind.
 /// A range head is compared as the range's commits are: a head written by
 /// plain git records no change id, jj adds one when it signs, and the
-/// strict comparison would reject the signed head.
+/// strict comparison would reject the signed head. A tag request names one
+/// commit by its id. A record of a retired kind matches nothing.
 pub(crate) fn head_matches(request: &Request, head: &Head) -> bool {
     match request.kind {
         Kind::Range => same_commit(&request.head, &head.identity),
-        Kind::Head | Kind::Open | Kind::Merge => identity_matches(request, head),
+        Kind::Head => identity_matches(request, head),
+        Kind::Tag => request.head.commit_id == head.identity.commit_id,
+        Kind::Retired => false,
     }
 }
 
-/// A signed request whose bookmark now carries a rewrite of the signed
-/// commit under a new id, which signing an ancestor produces, with the
-/// signature dropped. For a head or a range that is the recorded identity.
-/// For an open or merge seal it is the seal itself, read back from the
-/// store by the signed commit id: an unsigned seal on a local bookmark is
-/// never done, because a push would publish it. The request needs the key
-/// again.
+/// A signed head or range request whose bookmark now carries a rewrite of
+/// the signed commit under a new id, which signing an ancestor produces,
+/// with the signature dropped. The request needs the key again. A signed
+/// tag is a separate object that no rewrite of a commit changes.
 fn rewritten_since_signed(entry: &Live) -> bool {
     let request = &entry.request;
     if request.status != Status::Signed {
         return false;
     }
-    let (Some(repo), Some(head)) = (&entry.repo, &entry.head) else {
+    let Some(head) = &entry.head else {
         return false;
     };
     let Some(signed) = request.signed_commit.as_deref() else {
@@ -1420,16 +1307,35 @@ fn rewritten_since_signed(entry: &Live) -> bool {
     }
     match request.kind {
         Kind::Head | Kind::Range => head_matches(request, head),
-        Kind::Open | Kind::Merge => seal_rewritten(repo, signed, head),
+        Kind::Tag | Kind::Retired => false,
     }
 }
 
-/// The bookmark holds a rewrite of the seal signed at `signed`: the seal
-/// as the store still has it, under a new commit id. A seal the store no
-/// longer holds cannot be compared, and the bookmark counts as moved.
-fn seal_rewritten(repo: &Repo, signed: &str, head: &Head) -> bool {
-    repo.head_at(signed)
-        .is_ok_and(|seal| identities_match(&seal.identity, &head.identity))
+/// The state of a tag request. A queued one is stale once a tag of its
+/// name exists, or once no branch holds the commit. A signed one lists as
+/// signed while the tag still names the object that was signed, and as
+/// moved after that. A tag request rewrites no commit, so it never waits
+/// for another request.
+fn derive_tag(entry: &Live) -> Result<State, Error> {
+    let request = &entry.request;
+    let existing = match (&entry.repo, request.tag.as_deref()) {
+        (Some(repo), Some(name)) => repo.tag_object(name)?,
+        _ => None,
+    };
+    if request.status == Status::Signed {
+        return Ok(if existing.is_some() && existing == request.signed_commit {
+            State::Signed
+        } else {
+            State::Moved
+        });
+    }
+    if existing.is_some() || entry.head.is_none() {
+        return Ok(State::Stale);
+    }
+    if request.claim.is_some() {
+        return Ok(State::Claimed);
+    }
+    Ok(State::Current)
 }
 
 /// Failed is stored; everything else comes from the live head. Blocked is
@@ -1441,13 +1347,15 @@ fn derive(entry: &Live, others: &[Live]) -> Result<State, Error> {
     if request.status == Status::Failed {
         return Ok(State::Failed);
     }
+    if request.kind == Kind::Tag {
+        return derive_tag(entry);
+    }
     // A signed request is done. It lists as signed while the bookmark still
     // points at what was signed, and as moved once the bookmark, or the
     // workspace, went on: neither is a failure, both prune. A bookmark that
     // carries the signed commit's identity under a new id was rewritten, as
     // signing an ancestor does, and the request derives as a queued one
-    // again: current for a head or a range, stale for a seal, whose
-    // recorded head the unsigned seal no longer is.
+    // again.
     if request.status == Status::Signed {
         let at_signed = entry.head.as_ref().is_some_and(|head| {
             request.signed_commit.as_deref() == Some(head.identity.commit_id.as_str())
@@ -1468,23 +1376,15 @@ fn derive(entry: &Live, others: &[Live]) -> Result<State, Error> {
     if request.kind == Kind::Range && !range_holds(repo, request, head)? {
         return Ok(State::Stale);
     }
-    // A merge-seal binds the reviewed commit id itself, not an identity a
-    // rewrite may keep: the ledger reviewed that exact commit.
-    if request.kind == Kind::Merge
-        && request
-            .coverage
-            .as_ref()
-            .is_none_or(|coverage| coverage.reviewed_sha != head.identity.commit_id)
-    {
-        return Ok(State::Stale);
-    }
     // A range the owner signed by hand is recorded at the key, where every
     // commit is checked, so a signed head does not make it unverified.
-    if head.signed && !matches!(request.kind, Kind::Merge | Kind::Range) {
+    if head.signed && request.kind == Kind::Head {
         return Ok(State::Unverified);
     }
     for other in others {
+        // A tag request rewrites no commit, so it blocks nothing.
         if other.request.id == request.id
+            || other.request.kind == Kind::Tag
             || other.request.repository != request.repository
             || (other.request.status == Status::Signed && !rewritten_since_signed(other))
         {
@@ -1522,7 +1422,7 @@ fn observe(store: &Store) -> Result<Vec<Live>, Error> {
             repo
         };
         let head = match &repo {
-            Some(repo) => repo.head(&request.bookmark)?,
+            Some(repo) => observe_head(repo, &request)?,
             None => None,
         };
         live.push(Live {
@@ -1595,9 +1495,9 @@ fn short(commit_id: &str) -> &str {
 fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Head => "head",
-        Kind::Open => "open",
-        Kind::Merge => "merge",
         Kind::Range => "range",
+        Kind::Tag => "tag",
+        Kind::Retired => "retired",
     }
 }
 

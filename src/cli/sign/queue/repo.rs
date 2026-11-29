@@ -8,12 +8,14 @@
 //! refs through `jj git export`, and the commit objects, the ancestry, and
 //! the signatures are read with git plumbing, which has no such layer. jj
 //! runs `jj sign` with every signing setting pinned to the owner's
-//! user-scope value, and every jj call pins the git it runs.
+//! user-scope value, and every jj call pins the git it runs. A release tag
+//! is a git object jj does not write, so git signs it, with the gpg
+//! program and the key pinned the same way.
 //!
-//! The repository's own git config is the session's too. A push or a fetch
-//! runs with the settings that name a program pinned on the command line,
-//! so no hook, ssh wrapper, askpass, or credential helper from the
-//! candidate repository runs as the owner.
+//! The repository's own git config is the session's too. A push, a fetch,
+//! or a tag write runs with the settings that name a program pinned on the
+//! command line, so no hook, ssh wrapper, askpass, or credential helper
+//! from the candidate repository runs as the owner.
 
 use super::short;
 use super::store::Identity;
@@ -27,16 +29,14 @@ use std::process::{Command, Stdio};
 /// protected ref is looked for on the remote.
 pub(crate) const PROTECTED: [&str; 3] = ["main", "master", "trunk"];
 
-/// The zero id git accepts as "the ref does not exist".
-const ZERO: &str = "0000000000000000000000000000000000000000";
-
 pub(crate) struct Repo {
     /// The workspace root: where `KEYS` lives and where jj runs.
     pub workspace: PathBuf,
     /// The git directory every workspace of the repository shares.
     pub git_dir: PathBuf,
-    /// Whether jj manages the workspace. A plain git checkout, as a CI
-    /// runner has, can verify seals but never sign.
+    /// Whether jj manages the workspace. `open` always finds one. The
+    /// unit tests read a plain git store, which exports and imports
+    /// nothing and never signs a commit.
     pub jj: bool,
 }
 
@@ -106,40 +106,6 @@ impl Repo {
         })
     }
 
-    /// The repository a path belongs to, through jj when the path is a jj
-    /// workspace and through git alone otherwise, for verification on a
-    /// plain checkout.
-    pub(crate) fn open_for_reading(path: &Path) -> Result<Self, Error> {
-        if let Ok(repo) = Self::open(path) {
-            return Ok(repo);
-        }
-        let git = |args: &[&str]| -> Result<PathBuf, Error> {
-            let mut command = Command::new("git");
-            command.arg("-C").arg(path).args(args);
-            let output = pin_object_reads(&mut command)
-                .output()
-                .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-            if !output.status.success() {
-                return Err(Error::new(
-                    ErrorKind::Config,
-                    format!(
-                        "{} is not inside a git repository: {}",
-                        path.display(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                ));
-            }
-            Ok(canonical(Path::new(
-                String::from_utf8_lossy(&output.stdout).trim(),
-            )))
-        };
-        Ok(Self {
-            workspace: git(&["rev-parse", "--show-toplevel"])?,
-            git_dir: git(&["rev-parse", "--absolute-git-dir"])?,
-            jj: false,
-        })
-    }
-
     /// The identity requests and locks are keyed by: shared by every
     /// workspace of one repository.
     pub(crate) fn key(&self) -> String {
@@ -150,11 +116,86 @@ impl Repo {
     /// exports its bookmarks to git refs first, and refuses to export a
     /// conflicted one, which the queue refuses in turn.
     pub(crate) fn head(&self, bookmark: &str) -> Result<Option<Head>, Error> {
-        self.export(bookmark)?;
+        self.export(Some(bookmark))?;
         let Some(commit) = self.resolve(bookmark)? else {
             return Ok(None);
         };
         self.head_at(&commit).map(Some)
+    }
+
+    /// The commit a session names for a tag: a commit id, in full or as a
+    /// prefix of seven or more characters, or else a bookmark. `None` when
+    /// neither resolves. The bookmarks are exported first, so a bookmark
+    /// names the head jj has now. Nothing else is read as a revision: `HEAD`
+    /// names no commit of the session's in a store that several workspaces
+    /// share.
+    pub(crate) fn named_commit(&self, revision: &str) -> Result<Option<String>, Error> {
+        self.export(None)?;
+        let is_id =
+            (7..=40).contains(&revision.len()) && revision.chars().all(|c| c.is_ascii_hexdigit());
+        if is_id && let Some(commit) = self.rev_parse(revision)? {
+            return Ok(Some(commit));
+        }
+        self.rev_parse(&format!("refs/heads/{revision}"))
+    }
+
+    /// The commit a tag request names, while the store holds it and a
+    /// bookmark or a remote-tracking ref still reaches it. `None` once the
+    /// commit is gone: a rewrite, as signing it in place makes, leaves the
+    /// old object in the store and takes every ref off it.
+    pub(crate) fn tag_commit(&self, commit: &str) -> Result<Option<Head>, Error> {
+        self.export(None)?;
+        if self.rev_parse(commit)?.is_none() || !self.reachable(commit)? {
+            return Ok(None);
+        }
+        self.head_at(commit).map(Some)
+    }
+
+    /// Whether a bookmark or a remote-tracking ref reaches `commit`.
+    fn reachable(&self, commit: &str) -> Result<bool, Error> {
+        let listing = self.git_stdout(&[
+            "for-each-ref",
+            "--count=1",
+            "--format=%(refname)",
+            "--contains",
+            commit,
+            "refs/heads/",
+            "refs/remotes/",
+        ])?;
+        Ok(!listing.trim().is_empty())
+    }
+
+    /// The object a tag's ref names, unpeeled, or `None` when the tag does
+    /// not exist: a tag object for an annotated tag, a commit for a
+    /// lightweight one.
+    pub(crate) fn tag_object(&self, name: &str) -> Result<Option<String>, Error> {
+        let output = self
+            .git()
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("refs/tags/{name}"))
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(Some(
+            String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        ))
+    }
+
+    /// Whether git accepts `name` as a tag name. A name that starts with a
+    /// hyphen is refused too, because a command line would read it as an
+    /// option.
+    pub(crate) fn valid_tag_name(&self, name: &str) -> Result<bool, Error> {
+        if name.is_empty() || name.starts_with('-') {
+            return Ok(false);
+        }
+        let status = self
+            .git()
+            .args(["check-ref-format", &format!("refs/tags/{name}")])
+            .status()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        Ok(status.success())
     }
 
     /// The identity and signature state of one commit, by its id.
@@ -189,7 +230,9 @@ impl Repo {
             .collect())
     }
 
-    fn export(&self, bookmark: &str) -> Result<(), Error> {
+    /// Export jj's bookmarks to git refs. With a bookmark named, a refusal
+    /// to export that one is an error.
+    fn export(&self, bookmark: Option<&str>) -> Result<(), Error> {
         if !self.jj {
             return Ok(());
         }
@@ -198,7 +241,9 @@ impl Repo {
             .output()
             .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run jj: {error}")))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if export_refused(&stderr, bookmark) {
+        if let Some(bookmark) = bookmark
+            && export_refused(&stderr, bookmark)
+        {
             return Err(Error::new(
                 ErrorKind::Config,
                 format!("{bookmark} is conflicted: resolve the bookmark first"),
@@ -236,24 +281,8 @@ impl Repo {
         self.git_stdout(&["cat-file", "commit", commit])
     }
 
-    /// A file's content in a commit's tree, or `None` when the tree has no
-    /// such path. The path is repository-relative with forward slashes.
-    pub(crate) fn file_at(&self, commit: &str, path: &str) -> Result<Option<String>, Error> {
-        let output = self
-            .git()
-            .args(["cat-file", "-e"])
-            .arg(format!("{commit}:{path}"))
-            .output()
-            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        self.git_stdout(&["show", &format!("{commit}:{path}")])
-            .map(Some)
-    }
-
     /// A commit's identity with its parents as commit ids, straight from
-    /// the object: what the seal checks compare.
+    /// the object: what the signing program matches each payload against.
     pub(crate) fn commit(&self, commit: &str) -> Result<Identity, Error> {
         parse_commit(commit, &self.cat_commit(commit)?)
     }
@@ -284,8 +313,8 @@ impl Repo {
     }
 
     /// The remote-tracking ref of the protected branch: the first of
-    /// `main`, `master`, `trunk` the remote has. `KEYS` and the seal
-    /// search base come from here, never from the working tree.
+    /// `main`, `master`, `trunk` the remote has. `KEYS` and the base of a
+    /// range come from here, never from the working tree.
     pub(crate) fn protected_ref(&self, remote: &str) -> Result<String, Error> {
         for name in PROTECTED {
             let reference = format!("refs/remotes/{remote}/{name}");
@@ -315,58 +344,109 @@ impl Repo {
         Ok(Some(output.stdout))
     }
 
-    /// Commit ids and subjects reachable from `head` and not from `base`,
-    /// parents after children, at most `limit` of them.
-    pub(crate) fn range_subjects(
+    /// `git tag --sign <name> <commit>`: an annotated tag whose message is
+    /// its name, signed with the owner's gpg program and key. The gpg
+    /// settings are pinned on the command line and no hook of the
+    /// repository runs. Session identity overrides never reach the tagger
+    /// line. git refuses a tag that exists. Without a key in the owner's
+    /// settings git picks the key itself, and the verification against
+    /// `KEYS` that follows is what refuses a foreign one.
+    pub(crate) fn sign_tag(
         &self,
-        base: &str,
-        head: &str,
-        limit: usize,
-    ) -> Result<Vec<(String, String)>, Error> {
-        let count = limit.to_string();
-        let range = format!("{base}..{head}");
-        let listing = self.git_stdout(&[
-            "log",
-            "--topo-order",
-            "--format=%H%x1f%s",
-            "-n",
-            &count,
-            &range,
-        ])?;
-        Ok(parse_subjects(&listing))
+        name: &str,
+        commit: &str,
+        signing: &Signing,
+    ) -> Result<SignOutcome, Error> {
+        let hooks = tempfile::tempdir().map_err(|error| {
+            Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
+        })?;
+        let mut command = self.hookless_git(hooks.path());
+        for variable in super::super::IDENTITY_OVERRIDES {
+            command.env_remove(variable);
+        }
+        for setting in signing.git_overrides() {
+            command.arg("-c").arg(setting);
+        }
+        // Each value is joined to its option, so git reads none of them as
+        // an option of its own.
+        command
+            .args(["tag", "--sign"])
+            .arg(format!("--message={name}"));
+        if let Some(key) = &signing.key {
+            command.arg(format!("--local-user={key}"));
+        }
+        let output = command
+            .arg(name)
+            .arg(commit)
+            .stdin(Stdio::inherit())
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        Ok(classify_sign_output(
+            output.status.success(),
+            &String::from_utf8_lossy(&output.stderr),
+        ))
     }
 
-    /// `git push <remote> <commit>:refs/heads/<bookmark>` with a lease on
-    /// `expected`, the remote head the caller verified, or on the ref not
-    /// existing when `expected` is `None`. Transport settings are pinned,
-    /// stdio is inherited so ssh can prompt, and jj imports the result.
-    pub(crate) fn push(
-        &self,
-        remote: &str,
-        commit: &str,
-        bookmark: &str,
-        expected: Option<&str>,
-    ) -> Result<(), Error> {
+    /// Remove a tag's ref while it still names `object`, with no hook of
+    /// the repository: how the queue takes back a tag it wrote and could
+    /// not verify.
+    pub(crate) fn delete_tag(&self, name: &str, object: &str) -> Result<(), Error> {
+        let hooks = tempfile::tempdir().map_err(|error| {
+            Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
+        })?;
+        let output = self
+            .hookless_git(hooks.path())
+            .args(["update-ref", "-d", &format!("refs/tags/{name}"), object])
+            .output()
+            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(Error::new(
+            ErrorKind::Io,
+            format!(
+                "git update-ref -d refs/tags/{name} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ))
+    }
+
+    /// Whether `object` is a tag object, which an annotated tag's ref names.
+    pub(crate) fn is_tag_object(&self, object: &str) -> Result<bool, Error> {
+        Ok(self.git_stdout(&["cat-file", "-t", object])?.trim() == "tag")
+    }
+
+    /// `git push <remote> refs/tags/<name>`, that one ref and nothing
+    /// else, never forced: a remote that already has the tag refuses it.
+    /// Transport settings are pinned and stdio is inherited so ssh can
+    /// prompt.
+    pub(crate) fn push_tag(&self, remote: &str, name: &str) -> Result<(), Error> {
         let hooks = tempfile::tempdir().map_err(|error| {
             Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
         })?;
         let status = self
             .transport_git(hooks.path())
             .args(["push", remote])
-            .arg(format!("{commit}:refs/heads/{bookmark}"))
-            .arg(format!(
-                "--force-with-lease=refs/heads/{bookmark}:{}",
-                expected.unwrap_or("")
-            ))
+            .arg(format!("refs/tags/{name}:refs/tags/{name}"))
             .status()
             .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-        if !status.success() {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("git push of {bookmark} to {remote} failed"),
-            ));
+        if status.success() {
+            return Ok(());
         }
-        self.import()
+        Err(Error::new(
+            ErrorKind::Io,
+            format!("git push of tag {name} to {remote} failed"),
+        ))
+    }
+
+    /// `git` with the hooks directory pinned to an empty one, so a ref
+    /// write runs no hook the repository names.
+    fn hookless_git(&self, hooks: &Path) -> Command {
+        let mut command = self.git();
+        command
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.display()));
+        command
     }
 
     /// `git` with every setting that names a program to run pinned, so the
@@ -374,10 +454,8 @@ impl Repo {
     /// `ssh`, no askpass, no git proxy, and only the system and user
     /// credential helpers.
     fn transport_git(&self, hooks: &Path) -> Command {
-        let mut command = self.git();
+        let mut command = self.hookless_git(hooks);
         command
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", hooks.display()))
             .args(["-c", "core.sshCommand=ssh"])
             .args(["-c", "core.askPass="])
             .args(["-c", "core.gitProxy="])
@@ -385,10 +463,9 @@ impl Repo {
         for helper in trusted_credential_helpers() {
             command.arg("-c").arg(helper);
         }
-        // The seal's own credential for an HTTPS push: `gh auth git-credential`,
-        // named here for this one process. `open` already reads the draft and
-        // flips it ready through the same gh login, so the push grants nothing
-        // that call did not, and no machine-wide helper is needed or read.
+        // The credential for an HTTPS push when no trusted helper has one:
+        // `gh auth git-credential`, named here for this one process, so no
+        // machine-wide helper is needed or read.
         command.args(["-c", "credential.helper=!gh auth git-credential"]);
         command
     }
@@ -410,80 +487,34 @@ impl Repo {
         ))
     }
 
-    /// The URL of a remote from the git configuration, `None` when unset.
-    pub(crate) fn remote_url(&self, remote: &str) -> Result<Option<String>, Error> {
+    /// The object the remote's `refs/tags/<name>` names, `None` when the
+    /// remote has no such tag, read under pinned transport settings. An
+    /// unreachable remote is an error text: the push would fail the same
+    /// way after the key.
+    pub(crate) fn remote_tag(&self, remote: &str, name: &str) -> Result<Option<String>, String> {
+        let hooks =
+            tempfile::tempdir().map_err(|error| format!("cannot make a temp dir: {error}"))?;
+        let reference = format!("refs/tags/{name}");
         let output = self
-            .git()
-            .args(["config", "--get", &format!("remote.{remote}.url")])
+            .transport_git(hooks.path())
+            .args(["ls-remote", "--refs", remote, &reference])
             .output()
-            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
+            .map_err(|error| format!("cannot run git: {error}"))?;
         if !output.status.success() {
-            return Ok(None);
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
-        Ok(Some(
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        ))
-    }
-
-    /// `git diff --stat` between the merge base of `base` and `head` and
-    /// `head`: what the pull request introduces.
-    pub(crate) fn diff_stat(&self, base: &str, head: &str) -> Result<String, Error> {
-        let stat = self.git_stdout(&["diff", "--stat", &format!("{base}...{head}")])?;
-        Ok(if stat.trim().is_empty() {
-            "no file changes".to_string()
-        } else {
-            stat.trim_end().to_string()
-        })
-    }
-
-    /// An empty commit above `parent` with `parent`'s tree and the given
-    /// message, written with git plumbing under the owner's configured
-    /// identity. Session identity overrides never reach it.
-    pub(crate) fn empty_commit(&self, parent: &str, message: &str) -> Result<String, Error> {
-        let tree = self.commit(parent)?.tree_id;
-        let mut command = self.git();
-        for variable in super::super::IDENTITY_OVERRIDES {
-            command.env_remove(variable);
-        }
-        let output = command
-            .args(["commit-tree", &tree, "-p", parent, "-m", message])
-            .output()
-            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-        if !output.status.success() {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "git commit-tree failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-
-    /// Move a bookmark's git ref from `old` to `new` as one compare-and-swap,
-    /// then let jj import the move so `jj sign` can find the commit.
-    pub(crate) fn move_bookmark(&self, bookmark: &str, new: &str, old: &str) -> Result<(), Error> {
-        self.git_stdout(&["update-ref", &format!("refs/heads/{bookmark}"), new, old])?;
-        self.import()
-    }
-
-    /// A new bookmark at `commit`, refused when the ref already exists.
-    pub(crate) fn create_bookmark(&self, bookmark: &str, commit: &str) -> Result<(), Error> {
-        self.git_stdout(&[
-            "update-ref",
-            &format!("refs/heads/{bookmark}"),
-            commit,
-            ZERO,
-        ])?;
-        self.import()
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, listed)| *listed == reference)
+            .map(|(object, _)| object.to_string()))
     }
 
     /// `git fetch <remote> <protected>` under pinned transport settings, so
     /// `KEYS` is read as the forge has it now and a rotated key is honored.
     /// The forge may be unreachable when the owner signs, so a failed fetch
-    /// is reported and the last-fetched ref stands: the seal then verifies
-    /// against the older `KEYS`, which the verifier on the forge catches.
+    /// is reported and the last-fetched ref stands: the signature is then
+    /// checked against the older `KEYS`.
     pub(crate) fn refresh_protected(&self, remote: &str, reference: &str) -> Result<(), String> {
         let Some(name) = reference.strip_prefix(&format!("refs/remotes/{remote}/")) else {
             return Err(format!(
@@ -504,38 +535,8 @@ impl Repo {
         Ok(())
     }
 
-    /// `git fetch <remote> refs/pull/<number>/head` under pinned transport
-    /// settings: the outside pull request's head as the forge serves it,
-    /// returned by commit id.
-    pub(crate) fn fetch_pull_head(&self, remote: &str, number: u64) -> Result<String, Error> {
-        let hooks = tempfile::tempdir().map_err(|error| {
-            Error::new(ErrorKind::Io, format!("cannot make a temp dir: {error}"))
-        })?;
-        let refspec = format!("refs/pull/{number}/head:refs/adopt/{number}");
-        let output = self
-            .transport_git(hooks.path())
-            .args(["fetch", "--no-tags", remote, &refspec])
-            .output()
-            .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
-        if !output.status.success() {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!(
-                    "git fetch of refs/pull/{number}/head failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-            ));
-        }
-        self.rev_parse(&format!("refs/adopt/{number}"))?
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Io,
-                    format!("fetched refs/pull/{number}/head but git cannot resolve it"),
-                )
-            })
-    }
-
-    fn import(&self) -> Result<(), Error> {
+    /// Let jj read the git refs again, so it knows a tag git wrote.
+    pub(crate) fn import(&self) -> Result<(), Error> {
         if !self.jj {
             return Ok(());
         }
@@ -581,13 +582,23 @@ impl Repo {
     /// `git verify-commit --raw` path as `rune sign --verify`, with the gpg
     /// program pinned so the repository's git config cannot name another.
     pub(crate) fn verify(&self, commit: &str, signing: &Signing) -> Result<Verdict, Error> {
-        let output = self
-            .git()
-            .arg("-c")
-            .arg(format!("gpg.program={}", signing.program))
-            .arg("-c")
-            .arg(format!("gpg.openpgp.program={}", signing.program))
-            .args(["-c", "gpg.format=openpgp", "verify-commit", "--raw", commit])
+        self.verify_object("verify-commit", commit, signing)
+    }
+
+    /// The owner's gpg verdict on a tag object's signature, through
+    /// `git verify-tag --raw` with the same pins. The tag is named by its
+    /// object id, so no ref can stand in for it.
+    pub(crate) fn verify_tag(&self, object: &str, signing: &Signing) -> Result<Verdict, Error> {
+        self.verify_object("verify-tag", object, signing)
+    }
+
+    fn verify_object(&self, verb: &str, object: &str, signing: &Signing) -> Result<Verdict, Error> {
+        let mut command = self.git();
+        for setting in signing.git_overrides() {
+            command.arg("-c").arg(setting);
+        }
+        let output = command
+            .args([verb, "--raw", object])
             .output()
             .map_err(|error| Error::new(ErrorKind::Io, format!("cannot run git: {error}")))?;
         let raw = String::from_utf8_lossy(&output.stderr);
@@ -740,6 +751,16 @@ impl Signing {
                 .unwrap_or_else(|| "gpg".to_string()),
             key: user_setting(workspace, "signing.key")?,
         })
+    }
+
+    /// `-c` settings that pin the gpg program git signs and verifies with,
+    /// so the repository's git config cannot name another.
+    pub(crate) fn git_overrides(&self) -> [String; 3] {
+        [
+            format!("gpg.program={}", self.program),
+            format!("gpg.openpgp.program={}", self.program),
+            "gpg.format=openpgp".to_string(),
+        ]
     }
 
     /// `--config` overrides that pin every signing setting `jj sign` reads.
@@ -1173,13 +1194,11 @@ fn jj(workspace: &Path) -> Command {
     command
 }
 
-/// Credential helpers from the system and user git config, in that order,
-/// which a push re-applies after resetting the list the repository set.
 /// Whether the pinned transport can authenticate an HTTPS push to `url`:
 /// `gh` is logged in for the host, or a trusted (system or user scope)
 /// credential helper covers it. SSH and local URLs need none. Checked
-/// before the key touch, because a seal that cannot be pushed is a signed
-/// orphan.
+/// before the key touch, because a tag that cannot be pushed stays behind
+/// as a signed tag no remote has.
 pub(crate) fn transport_can_authenticate(url: &str) -> bool {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return true;
@@ -1254,16 +1273,6 @@ pub(crate) fn helper_settings(listing: &str) -> Vec<String> {
         .map(|line| match line.split_once(' ') {
             Some((key, value)) => format!("{key}={value}"),
             None => format!("{line}="),
-        })
-        .collect()
-}
-
-fn parse_subjects(listing: &str) -> Vec<(String, String)> {
-    listing
-        .lines()
-        .filter_map(|line| {
-            let (commit, subject) = line.split_once('\u{1f}')?;
-            Some((commit.to_string(), subject.to_string()))
         })
         .collect()
 }
