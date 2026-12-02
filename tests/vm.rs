@@ -484,6 +484,8 @@ fn a_missing_tool_names_the_install() {
 }
 
 /// A stand-in hub that lists two models to any bearer, for `count` requests.
+/// Only the terminal test uses it, and that test needs macOS's `script`.
+#[cfg(target_os = "macos")]
 fn hub(count: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{Read as _, Write as _};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
