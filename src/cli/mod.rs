@@ -63,6 +63,7 @@ mod surface;
 pub(crate) mod target;
 mod todo;
 pub(crate) mod validate;
+mod vm;
 pub(crate) mod watchlist;
 
 #[cfg(test)]
@@ -931,6 +932,15 @@ enum Command {
     Interface {
         #[command(subcommand)]
         action: Option<interface::InterfaceAction>,
+    },
+
+    /// Create, check and connect agent VMs: Linux guests in which a coding agent runs without approval checks
+    #[command(
+        after_help = "EXAMPLES:\n  rune vm\n  rune vm up agent-linux\n  rune vm doctor agent-linux\n  rune vm stop agent-linux\n\nSTAGES:\n  `up` creates the VM from rune's template, prepares the guest on its\n  first boot, checks readiness, places the VM's hub keys when you run it\n  in your terminal, and prints a T3 Code pairing code. A second run\n  resumes at the first stage that is not done.\n\nEvery start compares the VM tool's configuration with rune's template\nand refuses any difference, any host folder, and any host-wide override.\nRun the commands from your own terminal: inside a harness's command\nsandbox Lima cannot read its instances."
+    )]
+    Vm {
+        #[command(subcommand)]
+        action: Option<vm::VmAction>,
     },
 
     /// Launch a read-only web dashboard showing rune state, provenance,
@@ -2507,6 +2517,9 @@ pub fn run() -> i32 {
         Command::Interface { action } => {
             return exit_code(interface::execute(action, args.json), args.json);
         }
+        Command::Vm { action } => {
+            return exit_code(vm::execute(action, args.json), args.json);
+        }
         #[cfg(feature = "dashboard")]
         Command::Dashboard { root, port } => {
             return exit_code(dashboard::execute(&root, port), args.json);
@@ -3225,6 +3238,12 @@ fn plumbing_help(help: &mut String) {
         "interface",
         "list | status <NAME> | enable <NAME> --dry-run",
         "List interfaces, and show what enable would write",
+    );
+    help_command(
+        help,
+        "vm",
+        "up <NAME> [--pair] | doctor <NAME> | stop <NAME>",
+        "Create, check and connect agent VMs",
     );
     help_command(
         help,
