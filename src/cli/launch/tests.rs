@@ -22,6 +22,7 @@ fn context(root: &Path, launch: Launch, extensions: Vec<PathBuf>) -> LaunchConte
 
             theme: None,
             capture: ontology::Capture::default(),
+            vm: ontology::Vm::default(),
         },
     }
 }
@@ -274,6 +275,7 @@ fn resolved_launch_preserves_interactive_arguments_and_dry_run() {
 
             theme: None,
             capture: ontology::Capture::default(),
+            vm: ontology::Vm::default(),
         },
     )
     .expect("resolved launch");
@@ -1275,6 +1277,7 @@ fn endpoint_comes_from_the_plan_or_the_tools_base_url_key_in_the_env() {
 
         theme: None,
         capture: ontology::Capture::default(),
+        vm: ontology::Vm::default(),
     };
     let resolved = resolve_with_config(
         "claude",
@@ -2108,6 +2111,7 @@ fn launch_route_keys_include_the_settings_env_of_a_claude_profile() {
 
             theme: None,
             capture: ontology::Capture::default(),
+            vm: ontology::Vm::default(),
         },
     )
     .expect("resolved launch");
@@ -2173,6 +2177,7 @@ fn try_resolve_with_config_for_tests(
 
             theme: None,
             capture: ontology::Capture::default(),
+            vm: ontology::Vm::default(),
         },
     )
 }

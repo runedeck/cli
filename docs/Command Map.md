@@ -79,3 +79,18 @@ artifact with its sidecars and records `transferredFrom: <artifact>@<commit>`.
   concise review metadata into adopt/v1 sidecars, then removes the temporary
   block state. Content that will ship to other people goes through `adopt`.
   scratch experiments can use `import`.
+
+## Running agent VMs
+
+- `vm up NAME`: the owner's one command. It creates a Linux VM from the
+  template that rune embeds, prepares the guest on its first boot, checks
+  readiness, places the VM's hub keys when it runs in a terminal, and
+  prints a T3 Code pairing code. A second run resumes at the first stage
+  that is not done. `--supervised` is the start that a supervisor job runs.
+- `vm doctor NAME`: every check of every stage. It writes nothing.
+- `vm stop NAME`: holds the VM, so its job does not start it, then stops it.
+- `vm`: the VMs that carry rune's id.
+
+Every start compares the VM tool's configuration of the instance with the
+template and refuses any difference, a host folder, or a host-wide
+override. Lima is the first VM tool.

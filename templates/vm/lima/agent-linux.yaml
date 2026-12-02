@@ -1,0 +1,109 @@
+# The Lima template of a rune agent VM: a Linux guest in which a coding agent
+# runs without approval checks, driven from T3 Code on the host. `rune vm up`
+# fills the params, the host port and the guest scripts (templates/vm/guest)
+# and passes the result to `limactl create` on stdin. Every start compares
+# the instance's configuration with this file, so a key that matters for
+# isolation is set here even where it equals Lima's own default.
+# Reference: https://lima-vm.io/docs/templates/
+minimumLimaVersion: 2.3.0
+
+# vz is the VM type that can keep the guest from the host's loopback
+# services (networkOpts below).
+vmType: vz
+
+# The images and digests of Lima 2.3.0's own Ubuntu 26.04 template,
+# release-20261016, with no fallback to an unpinned image.
+images:
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20261016/ubuntu-26.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:8eb876c2ccc4b6ff89e4a65d511815923b285e04503ba465809bf587f763da24"
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20261016/ubuntu-26.04-server-cloudimg-amd64.img"
+  arch: "x86_64"
+  digest: "sha256:5645d0318ad21f643ebb1ac4567514620e9893380b07b0201fda163baa5b7eb5"
+
+cpus: 4
+memory: 8GiB
+disk: 100GiB
+
+# The same guest account in every VM, whatever the host account is.
+user:
+  name: agent
+
+# No folder of the host is visible in the guest.
+mounts: []
+
+containerd:
+  system: false
+  user: false
+
+networkOpts:
+  # The guest reaches no service on the host's loopback address.
+  hostLoopback: false
+
+# The guest gets no proxy setting of the process that started it, so its
+# network does not depend on who ran `up`.
+propagateProxyEnv: false
+
+# No key of the host reaches the guest: no agent forwarding, no X11, and
+# only Lima's own key opens its SSH.
+ssh:
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  forwardX11Trusted: false
+
+# The T3 Code server on the host's loopback address only, and nothing else:
+# Lima's own last rule would forward every other guest loopback port.
+portForwards:
+- guestPort: 43773
+  hostIP: "127.0.0.1"
+  hostPort: 43773
+- guestIP: "127.0.0.1"
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+- guestIP: "0.0.0.0"
+  guestPortRange: [1, 65535]
+  proto: any
+  ignore: true
+
+param:
+  runeVmId: ""
+  runeLabel: ""
+  # address:port items, separated by spaces, IPv6 in brackets.
+  runeHub: ""
+  runeReceiver: ""
+  # The receiver as a URL for the harnesses' telemetry, or empty for none.
+  runeReceiverUrl: ""
+  # Lima's user-mode network under vz: the gateway is the guest's DNS
+  # resolver, and Lima's SSH connections come from it.
+  runeResolver: "192.168.5.2"
+  runeManager: "192.168.5.2"
+  runeAptSnapshot: ""
+  runeClaudeVersion: ""
+  runeClaudeSha256Arm64: ""
+  runeClaudeSha256X64: ""
+  runeCodexVersion: ""
+  runeCodexSha256Arm64: ""
+  runeCodexSha256X64: ""
+  runeCodexHostSha256Arm64: ""
+  runeCodexHostSha256X64: ""
+  runeT3Version: ""
+  runeT3Sha256Arm64: ""
+  runeT3Sha256X64: ""
+
+provision:
+- mode: boot
+  script: ""
+- mode: system
+  script: ""
+- mode: user
+  script: ""
+
+probes:
+- mode: readiness
+  description: the guard, both boot scripts of this boot, and the T3 Code server on port 43773
+  script: ""
+  hint: |
+    The guard, a boot script, or the T3 Code server of the guest failed.
+    Read "/var/log/cloud-init-output.log" and "journalctl --user -u t3-code.service" in the guest.
