@@ -345,6 +345,28 @@ pub fn load_tool_mappings(
     }
 }
 
+/// Explicit model selection and skill validation must agree on the registry.
+/// Only an absent local registry permits the embedded one.
+pub fn load_models_strict(module: &Path) -> Result<HashMap<String, Vec<String>>, String> {
+    let config = module.join("config/models.yaml");
+    let models = if config.try_exists().map_err(|error| error.to_string())? {
+        let text = fs::read_to_string(&config).map_err(|error| error.to_string())?;
+        provider::load_models(&text)?
+    } else {
+        provider::load_models(EMBEDDED_MODELS)?
+    };
+    if models.is_empty()
+        || models.values().any(Vec::is_empty)
+        || models
+            .values()
+            .flatten()
+            .any(|model| model.trim().is_empty())
+    {
+        return Err("model registry is empty or contains an empty identifier".into());
+    }
+    Ok(models)
+}
+
 /// Load model definitions from models.yaml, falling back to embedded defaults.
 ///
 /// Returns an empty map if neither the module file nor the embedded file
