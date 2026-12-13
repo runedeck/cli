@@ -537,9 +537,8 @@ enum Command {
         #[arg(long, value_name = "PREFIX")]
         only: Option<String>,
 
-        /// Override each provider's default model when selecting
-        /// `provider/<model>/` qualifier variants (exact model ID from
-        /// config/models.yaml; ignored for providers that lack it).
+        /// Select `provider/<model>/` variants by exact ID from config/models.yaml.
+        /// At least one selected provider must support the ID. Others keep their defaults.
         #[arg(long, value_name = "MODEL_ID")]
         model: Option<String>,
 
@@ -554,9 +553,8 @@ enum Command {
         #[arg(long, value_name = "DIR", default_value = ".")]
         source: String,
 
-        /// Override each provider's default model when selecting
-        /// `provider/<model>/` qualifier variants (exact model ID from
-        /// config/models.yaml; ignored for providers that lack it).
+        /// Select `provider/<model>/` variants by exact ID from config/models.yaml.
+        /// At least one configured provider must support the ID. Others keep their defaults.
         #[arg(long, value_name = "MODEL_ID")]
         model: Option<String>,
     },

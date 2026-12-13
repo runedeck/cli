@@ -109,6 +109,7 @@ mod skill_symlink_emission_tests {
 
 use rune::error::Error;
 use rune::result::{ActionResult, DeployedFile};
+use std::collections::HashMap;
 use std::path::Path;
 
 use crate::cli::config;
@@ -141,12 +142,20 @@ use crate::cli::config;
 /// Assemble, selecting model variants with `model_override` (the `--model`
 /// flag) in place of each provider's configured default model.
 pub fn execute_with_model(path: &str, model_override: Option<&str>) -> Result<ActionResult, Error> {
-    execute_with_options(path, &[], model_override)
+    assemble(path, None, model_override)
 }
 
 pub fn execute_with_options(
     path: &str,
     requested_providers: &[String],
+    model_override: Option<&str>,
+) -> Result<ActionResult, Error> {
+    assemble(path, Some(requested_providers), model_override)
+}
+
+fn assemble(
+    path: &str,
+    install_providers: Option<&[String]>,
     model_override: Option<&str>,
 ) -> Result<ActionResult, Error> {
     let module_root = Path::new(path);
@@ -170,20 +179,25 @@ pub fn execute_with_options(
 
     let merged_config = config::load_merged_config(module_root)?;
     let providers = config::load_providers(&merged_config)?;
-    let requested_providers = rune::provider::resolve_requested_names(
-        &providers,
-        requested_providers,
-    )
-    .map_err(|message| {
-        Error::config(message)
-            .with_code("provider.unknown")
-            .with_fix_command(format!(
-                "cd {} && rune provider",
-                crate::cli::shell_quote(&crate::cli::resolved_path(module_root).to_string_lossy())
-            ))
-    })?;
+    let requested_providers =
+        rune::provider::resolve_requested_names(&providers, install_providers.unwrap_or_default())
+            .map_err(|message| {
+                Error::config(message)
+                    .with_code("provider.unknown")
+                    .with_fix_command(format!(
+                        "cd {} && rune provider",
+                        crate::cli::shell_quote(
+                            &crate::cli::resolved_path(module_root).to_string_lossy()
+                        )
+                    ))
+            })?;
     let remap_content = config::load_remap_tools(module_root)?;
-    let models = config::load_models(module_root);
+    let models = assembly_models(
+        module_root,
+        &providers,
+        install_providers.map(|_| requested_providers.as_slice()),
+        model_override,
+    )?;
     let source_uri = config::load_source_uri(module_root);
     let provider_names: Vec<String> = providers.keys().cloned().collect();
     let valid_qualifiers = sources::build_valid_qualifiers(&provider_names, &models);
@@ -324,6 +338,44 @@ fn assemble_providers(
     Ok(())
 }
 
+fn assembly_models(
+    root: &Path,
+    providers: &HashMap<String, rune::provider::ProviderConfig>,
+    install_providers: Option<&[String]>,
+    model_override: Option<&str>,
+) -> Result<HashMap<String, Vec<String>>, Error> {
+    let Some(model) = model_override else {
+        return Ok(config::load_models(root));
+    };
+    let models = config::load_models_strict(root).map_err(|error| {
+        Error::config(format!("invalid config/models.yaml: {error}"))
+            .with_code("model.invalid_registry")
+    })?;
+    // Standalone assembly builds every provider. An install without a
+    // selector deploys only enabled providers, unless explicitly requested.
+    let supported = providers.iter().any(|(name, provider)| {
+        let selected = match install_providers {
+            None => true,
+            Some([]) => provider.enabled,
+            Some(names) => names.contains(name),
+        };
+        selected && supports_model(&models, name, model)
+    });
+    if !supported {
+        return Err(Error::config(format!(
+            "no selected provider supports --model {model:?}. Use an exact ID from config/models.yaml"
+        ))
+        .with_code("model.unknown"));
+    }
+    Ok(models)
+}
+
+fn supports_model(models: &HashMap<String, Vec<String>>, provider: &str, model: &str) -> bool {
+    models
+        .get(provider)
+        .is_some_and(|ids| ids.iter().any(|id| id == model))
+}
+
 /// Choose the model ID whose `provider/<model>/` variants win this assembly:
 /// `--model` when it is a valid model for the provider, otherwise the
 /// provider's configured default. An override that names another provider's
@@ -335,9 +387,7 @@ fn resolve_active_model(
     provider_name: &str,
 ) -> Option<String> {
     if let Some(override_id) = model_override
-        && models
-            .get(provider_name)
-            .is_some_and(|ids| ids.iter().any(|id| id == override_id))
+        && supports_model(models, provider_name, override_id)
     {
         return Some(override_id.to_string());
     }
