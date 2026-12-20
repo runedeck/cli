@@ -49,7 +49,7 @@ tool_matches_version() {
     local expected_version=$2
     command_exists "$command_name" || return 1
     version_output "$command_name" \
-        | grep -Eq "(^|[^0-9])${expected_version//./\\.}([^0-9]|$)"
+        | grep -E "(^|[^0-9])${expected_version//./\\.}([^0-9]|$)" > /dev/null
 }
 
 all_tools_match() {
@@ -209,7 +209,14 @@ verified_binary() {
 # A release archive is a tarball, or a zip for Windows.
 extract_archive() {
     case "$1" in
-        *.zip) unzip -q "$1" ;;
+        *.zip)
+            if command_exists unzip; then
+                unzip -q "$1"
+            else
+                # Git Bash can ship GNU tar. Use Windows' ZIP-capable bsdtar.
+                "${SYSTEMROOT:-$SystemRoot}/System32/tar.exe" -xf "$1"
+            fi
+            ;;
         *) tar -xf "$1" ;;
     esac
 }
