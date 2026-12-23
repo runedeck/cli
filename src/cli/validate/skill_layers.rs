@@ -166,7 +166,7 @@ fn source_configuration(skill: &Path, selected: &Path) -> Result<SourceConfigura
     let merged = rune::yaml::deep_merge(include_str!("../../../defaults.yaml"), &authored)?;
     let providers = rune::provider::load_providers(&merged)?;
     Ok(SourceConfiguration {
-        models: models_for(root)?,
+        models: super::super::config::load_models_strict(root)?,
         providers,
     })
 }
@@ -182,25 +182,4 @@ fn configuration_root<'a>(skill: &'a Path, selected: &'a Path) -> &'a Path {
             })
             .unwrap_or(skill)
     }
-}
-
-fn models_for(module: &Path) -> Result<HashMap<String, Vec<String>>, String> {
-    let config = module.join("config/models.yaml");
-    // A malformed authored registry must not fall back to embedded defaults.
-    let models = if config.try_exists().map_err(|error| error.to_string())? {
-        let text = fs::read_to_string(&config).map_err(|error| error.to_string())?;
-        rune::provider::load_models(&text)?
-    } else {
-        super::super::config::load_models(module)
-    };
-    if models.is_empty()
-        || models.values().any(Vec::is_empty)
-        || models
-            .values()
-            .flatten()
-            .any(|model| model.trim().is_empty())
-    {
-        return Err("model registry is empty or contains an empty identifier".into());
-    }
-    Ok(models)
 }

@@ -150,6 +150,139 @@ fn model_override_flag_selects_variant() {
 }
 
 #[test]
+fn astra_selects_its_rule_and_skill_without_changing_other_providers() {
+    let module = tempfile::tempdir().unwrap();
+    let root = module.path();
+    scaffold(root);
+    for (layer, text) in [
+        ("", "BASE"),
+        ("codex/", "CODEX"),
+        ("codex/gpt-5.5/", "DEFAULT"),
+        ("codex/gpt-6.3-astra/", "ASTRA"),
+    ] {
+        write_rule(root, &format!("{layer}Base.md"), text);
+        let skill = root.join("skills/Example").join(layer);
+        fs::create_dir_all(&skill).unwrap();
+        let metadata = if layer.is_empty() {
+            "name: Example\ndescription: Example skill"
+        } else {
+            "mode: replace"
+        };
+        fs::write(
+            skill.join("SKILL.md"),
+            format!("---\n{metadata}\n---\n\n{text}\n"),
+        )
+        .unwrap();
+    }
+
+    let check = |provider: &str, expected: &str| {
+        for file in ["rules/Base.md", "skills/Example/SKILL.md"] {
+            let path = root.join("build").join(provider).join(file);
+            let text = fs::read_to_string(path).unwrap();
+            assert_eq!(text.lines().last(), Some(expected), "{provider}/{file}");
+        }
+    };
+    assemble(root);
+    check("codex", "DEFAULT");
+    rune()
+        .args(["assemble", "--model", "gpt-6.3-astra", "--source"])
+        .arg(root)
+        .assert()
+        .success();
+    check("codex", "ASTRA");
+    check("gemini", "BASE");
+}
+
+#[test]
+fn unsupported_overrides_leave_the_build_and_target_untouched() {
+    let module = tempfile::tempdir().unwrap();
+    let root = module.path();
+    scaffold(root);
+    write_rule(root, "Base.md", "BASE");
+    fs::create_dir(root.join("build")).unwrap();
+    let previous = root.join("build/previous");
+    fs::write(&previous, "previous build").unwrap();
+    for args in [
+        &["assemble", "--model", "gpt-6.3-astr"][..],
+        &[
+            "install",
+            "--provider",
+            "codexcli",
+            "--model",
+            "gemini-2.5-pro",
+        ],
+    ] {
+        let output = rune()
+            .current_dir(root)
+            .args(args)
+            .args(["--json", "--source"])
+            .arg(root)
+            .assert()
+            .failure();
+        let error: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(error["code"], "model.unknown");
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "previous build");
+        assert!(!root.join(".codex").exists());
+    }
+}
+
+#[test]
+fn explicit_models_respect_the_source_registry_and_opt_in_providers() {
+    let module = tempfile::tempdir().unwrap();
+    let root = module.path();
+    scaffold(root);
+    write_rule(root, "Base.md", "BASE");
+    write_rule(root, "codex/local-model/Base.md", "LOCAL");
+    fs::write(
+        root.join("config.yaml"),
+        "providers:\n  codex:\n    enabled: false\n",
+    )
+    .unwrap();
+    fs::create_dir(root.join("config")).unwrap();
+    let registry = root.join("config/models.yaml");
+    fs::write(&registry, "codex: [local-model]\n").unwrap();
+    let install = |model: &str| {
+        let mut command = rune();
+        command
+            .args(["install", "--source"])
+            .arg(root)
+            .arg("--target")
+            .arg(root)
+            .args(["--model", model]);
+        command
+    };
+    rune()
+        .args(["assemble", "--model", "local-model", "--source"])
+        .arg(root)
+        .assert()
+        .success();
+    assert!(
+        fs::read_to_string(root.join("build/codex/rules/Base.md"))
+            .unwrap()
+            .contains("LOCAL")
+    );
+    install("local-model").assert().failure();
+    install("gpt-6.3-astra")
+        .args(["--provider", "codex"])
+        .assert()
+        .failure();
+    install("local-model")
+        .args(["--provider", "codexcli", "--provider", "gemini"])
+        .assert()
+        .success();
+    assert!(
+        fs::read_to_string(root.join(".codex/rules/Base.md"))
+            .unwrap()
+            .contains("LOCAL")
+    );
+    fs::write(registry, "codex: [").unwrap();
+    install("gpt-6.3-astra")
+        .args(["--provider", "codex"])
+        .assert()
+        .failure();
+}
+
+#[test]
 fn unknown_subdirectory_in_qualifier_dir_warns_and_skips() {
     let module = tempfile::tempdir().unwrap();
     scaffold(module.path());

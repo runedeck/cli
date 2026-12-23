@@ -4369,7 +4369,17 @@ fn a_run_whose_caller_went_stale_meanwhile_still_removes_its_workspace() {
     let caller = caller_dir.path().to_str().expect("caller path");
     jj(
         home.path(),
-        &["-R", main, "workspace", "add", "--name", "caller", caller],
+        &[
+            "-R",
+            main,
+            "workspace",
+            "add",
+            "-r",
+            "@-",
+            "--name",
+            "caller",
+            caller,
+        ],
     );
     // The harness stands in for the owner's session in the main checkout.
     let script = format!(
