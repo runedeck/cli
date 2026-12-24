@@ -86,7 +86,9 @@
               "model",
               "allowedTools"
             ],
-            "rules": [],
+            "rules": [
+              "paths"
+            ],
             "skills": [
               "name",
               "description",
