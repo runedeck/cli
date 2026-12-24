@@ -1,6 +1,6 @@
 name: Autofix Comment
 
-# Thin caller: the trusted autofix half lives in runedeck/seer.
+# Thin caller: the trusted autofix half lives in modrail/seer.
 on:
     workflow_run:
         workflows: [Autofix Suggest]
@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
     comment:
-        uses: runedeck/seer/.github/workflows/autofix-comment.yaml@main
+        uses: modrail/seer/.github/workflows/autofix-comment.yaml@main
         secrets:
             RUNEWRIGHT_APP_ID: ${{ secrets.RUNEWRIGHT_APP_ID }}
             RUNEWRIGHT_APP_KEY: ${{ secrets.RUNEWRIGHT_APP_KEY }}

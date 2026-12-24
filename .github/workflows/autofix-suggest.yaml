@@ -1,6 +1,6 @@
 name: Autofix Suggest
 
-# Thin caller: the untrusted autofix half lives in runedeck/seer. It runs
+# Thin caller: the untrusted autofix half lives in modrail/seer. It runs
 # pull request code, so it triggers on pull_request and passes no secrets.
 on:
     pull_request:
@@ -76,6 +76,6 @@ jobs:
     suggest:
         needs: [gate, release]
         if: '!cancelled() && ((github.event_name == ''workflow_dispatch'' && needs.gate.result == ''success'') || (github.event_name == ''pull_request'' && github.event.pull_request.draft == false && ((github.event.action == ''labeled'' && github.event.label.name == ''review:autofix'') || (github.event.action == ''ready_for_review'' && needs.release.outputs.summoned == ''true''))))'
-        uses: runedeck/seer/.github/workflows/autofix-suggest.yaml@main
+        uses: modrail/seer/.github/workflows/autofix-suggest.yaml@main
         with:
             pr_number: ${{ inputs.pr_number || '' }}

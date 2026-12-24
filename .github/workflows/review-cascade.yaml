@@ -1,6 +1,6 @@
 name: Review Cascade
 
-# Thin caller: the review cascade lives in runedeck/seer. pull_request_target,
+# Thin caller: the review cascade lives in modrail/seer. pull_request_target,
 # deliberately: the cascade is API-only and checks out nothing, and fork pull
 # requests need the base-context secrets. Never add a head checkout here
 # or in the body.
@@ -41,7 +41,7 @@ jobs:
     # workflows.
     cascade:
         if: github.event.pull_request.draft == false && ((github.event.action == 'labeled' && github.event.label.name == 'review') || contains(fromJSON('["ready_for_review", "synchronize", "reopened"]'), github.event.action))
-        uses: runedeck/seer/.github/workflows/review-cascade.yaml@main
+        uses: modrail/seer/.github/workflows/review-cascade.yaml@main
         with:
             macroscope_correctness_check: ${{ vars.MACROSCOPE_CORRECTNESS_CHECK }}
         secrets:
