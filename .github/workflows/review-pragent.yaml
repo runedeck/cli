@@ -1,6 +1,6 @@
 name: Review PR-Agent
 
-# Thin caller: the pr-agent lane lives in runedeck/seer. pull_request_target,
+# Thin caller: the pr-agent lane lives in modrail/seer. pull_request_target,
 # deliberately: the lane runs PR-Agent in command mode from a pinned image
 # and checks out nothing, and it needs the base-context model key. Never
 # add a head checkout here or in the body.
@@ -26,6 +26,6 @@ jobs:
     review:
         # skip:pr-agent is the owner override: the lane never runs under it.
         if: github.event.pull_request.draft == false && !contains(github.event.pull_request.labels.*.name, 'skip:pr-agent') && ((github.event.action == 'labeled' && github.event.label.name == 'review:pr-agent') || (github.event.action == 'ready_for_review' && contains(github.event.pull_request.labels.*.name, 'review:pr-agent')))
-        uses: runedeck/seer/.github/workflows/review-pragent.yaml@main
+        uses: modrail/seer/.github/workflows/review-pragent.yaml@main
         secrets:
             PR_AGENT_MODEL_KEY: ${{ secrets.PR_AGENT_MODEL_KEY }}

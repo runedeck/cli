@@ -1,6 +1,6 @@
 name: Issue Dedup
 
-# Thin caller: duplicate-issue triage lives in runedeck/seer.
+# Thin caller: duplicate-issue triage lives in modrail/seer.
 on:
     issues:
         types: [opened]
@@ -12,4 +12,4 @@ permissions:
 
 jobs:
     dedup:
-        uses: runedeck/seer/.github/workflows/issue-dedup.yaml@main
+        uses: modrail/seer/.github/workflows/issue-dedup.yaml@main

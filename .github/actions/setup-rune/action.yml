@@ -28,7 +28,7 @@ runs:
               REQUESTED: ${{ inputs.version }}
           run: |
               if [ "$REQUESTED" = "latest" ]; then
-                  VERSION=$(gh api repos/runedeck/rune/releases/latest --jq '.tag_name')
+                  VERSION=$(gh api repos/modrail/cli/releases/latest --jq '.tag_name')
               else
                   VERSION="$REQUESTED"
               fi
@@ -64,7 +64,7 @@ runs:
           run: |
               mkdir -p ~/.cache/rune-cli
               gh release download "$VERSION" \
-                  --repo runedeck/rune \
+                  --repo modrail/cli \
                   --pattern "$ARCHIVE" \
                   --dir /tmp
               if [[ "$ARCHIVE" == *.zip ]]; then

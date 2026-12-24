@@ -1,6 +1,6 @@
 name: Congrats
 
-# Thin caller: the greeting lives in runedeck/seer.
+# Thin caller: the greeting lives in modrail/seer.
 on:
     push:
         branches: [main]
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
     congrats:
-        uses: runedeck/seer/.github/workflows/congrats.yaml@main
+        uses: modrail/seer/.github/workflows/congrats.yaml@main
         secrets:
             RUNEWRIGHT_APP_ID: ${{ secrets.RUNEWRIGHT_APP_ID }}
             RUNEWRIGHT_APP_KEY: ${{ secrets.RUNEWRIGHT_APP_KEY }}

@@ -22,7 +22,7 @@ rules:
             # the proven head with credentials off; nothing from it runs.
             - draft-open.yaml
     unpinned-uses:
-        # runedeck/* first-party references are exempt from SHA pinning by
+        # modrail/* first-party references are exempt from SHA pinning by
         # the action-pinning check in quality.yaml; zizmor cannot express
         # that policy, so the files carry ignores.
         ignore:

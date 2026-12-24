@@ -5,7 +5,7 @@ name: Quality
 # proves the merge the queue is about to make, and the ruleset requires it.
 # There is no pull_request run: GitHub builds that merge commit once and
 # never rebuilds it when the base moves, so its verdict is about a tree
-# nobody can inspect (runedeck/cli #67, 2026-09-21). The queue's temporary
+# nobody can inspect (modrail/cli #67, 2026-09-21). The queue's temporary
 # branches are proven by the merge_group run alone.
 on:
     push:
@@ -37,14 +37,14 @@ jobs:
               run: python3 -m unittest discover -s tests -p 'test_auth*.py' -v
 
             # Third-party actions must be pinned to a full commit SHA;
-            # first-party paths (./) and runedeck/* refs are exempt.
+            # first-party paths (./) and modrail/* refs are exempt.
             - name: Action pinning
               run: |
                   # Comments are stripped before the SHA test so trailing
                   # text cannot fake a pin.
                   violations=$(grep -RnE '^[[:space:]]*-?[[:space:]]*uses:[[:space:]]*["'\'']?[^./[:space:]"'\'']' .github/workflows 2>/dev/null \
                       | sed 's/[[:space:]]#.*$//' \
-                      | grep -vE 'uses:[[:space:]]*["'\'']?(\./|runedeck/)' \
+                      | grep -vE 'uses:[[:space:]]*["'\'']?(\./|modrail/)' \
                       | grep -vE '@[0-9a-f]{40}["'\'']?$' || true)
                   if [ -n "$violations" ]; then
                       echo "Unpinned third-party actions:"

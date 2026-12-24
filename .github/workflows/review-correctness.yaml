@@ -1,6 +1,6 @@
 name: Review Correctness
 
-# Thin caller: the lane's body lives in runedeck/seer. The caller owns
+# Thin caller: the lane's body lives in modrail/seer. The caller owns
 # the triggers, the concurrency, and the permissions. The controller
 # invites the paid lane on a same-repository pull request's green head,
 # draft or ready, from the first push. The body's triage stands it down
@@ -61,7 +61,7 @@ jobs:
     review:
         if: '!cancelled() && github.event_name == ''pull_request_target'' && github.event.pull_request.head.repo.full_name == github.repository && !contains(github.event.pull_request.labels.*.name, ''skip:runeseer'') && ((github.event.action == ''labeled'' && github.event.label.name == ''review:runeseer'') || github.event.action == ''opened'' || github.event.action == ''synchronize'' || github.event.action == ''reopened'' || github.event.action == ''edited'' || github.event.action == ''ready_for_review'')'
         # A pull request must not modify the reviewer that judges the same head.
-        uses: runedeck/seer/.github/workflows/review-correctness.yaml@main
+        uses: modrail/seer/.github/workflows/review-correctness.yaml@main
         secrets:
             RUNESEER_APP_ID: ${{ secrets.RUNESEER_APP_ID }}
             RUNESEER_APP_KEY: ${{ secrets.RUNESEER_APP_KEY }}
