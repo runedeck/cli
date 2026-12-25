@@ -5745,20 +5745,43 @@ fn a_sigint_to_the_process_group_during_the_finish_lets_the_finish_complete() {
     let state = tempfile::tempdir().expect("state");
     let repository = jj_repository(home.path());
     let repo = repository.path().to_str().expect("repository path");
-    let marker = home.path().join("harness-done");
-    // Many files make the finish snapshot take a while: Ctrl-C arrives in
-    // the middle of it.
+    let harness_done = home.path().join("harness-done");
+    let finish_waits_for_jj = home.path().join("finish-waits-for-jj");
+    let let_jj_go = home.path().join("let-jj-go");
     let provider = executable_provider(
         home.path(),
         "fake-claude",
         &format!(
-            "#!/bin/sh\nmkdir many\ni=0\nwhile [ $i -lt 20000 ]; do echo $i > many/f$i.txt; i=$((i+1)); done\ntouch '{}'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}\\n'\n",
-            marker.display()
+            "#!/bin/sh\necho changed > changed.txt\ntouch '{}'\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done\"}}\\n'\n",
+            harness_done.display()
         ),
     );
+    let real_jj = std::process::Command::new("sh")
+        .args(["-c", "command -v jj"])
+        .output()
+        .expect("jj is on PATH");
+    let jj_held_at_the_finish = home.path().join("jj-held-at-the-finish");
+    std::fs::create_dir(&jj_held_at_the_finish).expect("stand-in folder");
+    executable_provider(
+        &jj_held_at_the_finish,
+        "jj",
+        &format!(
+            "#!/bin/sh\nif [ -e '{done}' ] && [ ! -e '{waits}' ]; then\n  touch '{waits}'\n  while [ ! -e '{go}' ]; do sleep 0.05; done\nfi\nexec '{real}' \"$@\"\n",
+            done = harness_done.display(),
+            waits = finish_waits_for_jj.display(),
+            go = let_jj_go.display(),
+            real = String::from_utf8_lossy(&real_jj.stdout).trim()
+        ),
+    );
+    let inherited_path = std::env::var_os("PATH").expect("PATH");
+    let path = std::env::join_paths(
+        std::iter::once(jj_held_at_the_finish).chain(std::env::split_paths(&inherited_path)),
+    )
+    .expect("PATH with the stand-in first");
 
     let started = Instant::now();
     let child = support::rune_process()
+        .env("PATH", path)
         .env("HOME", home.path())
         .env("CLIPROXY_API_KEY", "test-token")
         .env("XDG_STATE_HOME", state.path())
@@ -5782,19 +5805,19 @@ fn a_sigint_to_the_process_group_during_the_finish_lets_the_finish_complete() {
         .process_group(0)
         .spawn()
         .expect("rune spawns");
-    while !marker.exists() {
+    while !finish_waits_for_jj.exists() {
         assert!(
             started.elapsed() < Duration::from_secs(60),
-            "the harness never finished"
+            "the finish never called jj"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    std::thread::sleep(Duration::from_millis(500));
     let delivered = std::process::Command::new("kill")
         .args(["-INT", "--", &format!("-{}", child.id())])
         .status()
         .expect("kill runs");
     assert!(delivered.success(), "kill failed");
+    std::fs::write(&let_jj_go, "").expect("let jj go");
     let output = child.wait_with_output().expect("rune output");
     let printed = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
