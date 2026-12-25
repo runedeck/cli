@@ -209,7 +209,7 @@ fn each_claude_model_gets_only_its_own_rule() {
             .assert()
             .success();
         let text = fs::read_to_string(root.join("build/claude/rules/Base.md")).unwrap();
-        assert_eq!(text.lines().last(), Some(expected), "{model}");
+        assert_eq!(text.trim(), expected, "{model}");
     }
 }
 
