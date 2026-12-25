@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use super::encode::{Effect, HandlerResult};
 use rune::hooks::Harness;
+use rune::policy::repository_root;
 
 use super::payload::HandlerPayload;
 
@@ -475,15 +476,11 @@ pub(crate) fn resolve_identity(
 }
 
 fn find_roster(cwd: &Path) -> Option<PathBuf> {
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let candidate = d.join("authors.yaml");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-        dir = d.parent();
-    }
-    None
+    let root = repository_root(cwd)?;
+    cwd.ancestors()
+        .take_while(|dir| dir.starts_with(&root))
+        .map(|dir| dir.join("authors.yaml"))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Write the session's model identity into the checkout, so every tool
@@ -2582,6 +2579,19 @@ mod tests {
             jj_get(dir.path(), home.path(), "user.email"),
             "unlisted_model@codex.noreply.nexus.local"
         );
+    }
+
+    #[test]
+    fn roster_above_the_root_of_the_checkout_is_not_its_policy() {
+        let above = tempfile::tempdir().unwrap();
+        std::fs::write(above.path().join("authors.yaml"), ROSTER).unwrap();
+        let checkout = above.path().join("checkout");
+        let inside = checkout.join("src");
+        std::fs::create_dir_all(checkout.join(".jj")).unwrap();
+        std::fs::create_dir_all(&inside).unwrap();
+        assert_eq!(find_roster(&inside), None);
+        std::fs::write(checkout.join("authors.yaml"), ROSTER).unwrap();
+        assert_eq!(find_roster(&inside), Some(checkout.join("authors.yaml")));
     }
 
     #[test]
