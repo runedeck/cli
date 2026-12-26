@@ -20,12 +20,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- Accept `claude-opus-5-6` and `claude-fable-5-2` as model names for Claude variants.
 - Add `rune sign queue --tag <TAG> <COMMIT> --receipt <FILE>`, which queues a release tag for the owner's key.
 - Sign a queued tag at `rune sign next` and `rune sign all`, verify it against `KEYS`, and push it to `origin`.
 - Add `--tag <TAG>` to `rune sign show` and `rune sign drop`, which selects a tag request.
 
 ### Changed
 
+- Keep the `paths` field of a Claude rule, so Claude Code loads the rule only when it reads a matching file.
 - Sync the ceremony files to skeleton `51a2798e`: no `owner-seal` check, no signature check on a direct push to `main`, and `review/correctness` on the merge-queue commit.
 - Embed the skeleton at `51a2798e` in `rune init`. A new project gets no `owner-seal` workflow and no seal scripts.
 - **Breaking:** Print the help for `rune sign` alone. It wrote a signed seal commit and pushed it.

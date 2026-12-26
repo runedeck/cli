@@ -49,7 +49,10 @@ providers:
                 - agent
                 - paths
                 - shell
-            rules: []
+            # Claude Code loads a rule with `paths` only when it reads a
+            # matching file. Without the field, every session loads the rule.
+            # https://code.claude.com/docs/en/memory#path-specific-rules
+            rules: [paths]
         models:
             strong: [opus]
             fast: [sonnet]

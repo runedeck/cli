@@ -194,6 +194,59 @@ fn astra_selects_its_rule_and_skill_without_changing_other_providers() {
 }
 
 #[test]
+fn each_claude_model_gets_only_its_own_rule() {
+    let module = tempfile::tempdir().unwrap();
+    let root = module.path();
+    scaffold(root);
+    write_rule(root, "Base.md", "BASE");
+    write_rule(root, "claude/claude-opus-5-6/Base.md", "OPUS");
+    write_rule(root, "claude/claude-fable-5-2/Base.md", "FABLE");
+
+    for (model, expected) in [("claude-opus-5-6", "OPUS"), ("claude-fable-5-2", "FABLE")] {
+        rune()
+            .args(["assemble", "--model", model, "--source"])
+            .arg(root)
+            .assert()
+            .success();
+        let text = fs::read_to_string(root.join("build/claude/rules/Base.md")).unwrap();
+        assert_eq!(text.trim(), expected, "{model}");
+    }
+}
+
+#[test]
+fn claude_rule_keeps_its_path_scope() {
+    let module = tempfile::tempdir().unwrap();
+    let root = module.path();
+    scaffold(root);
+    write_rule(root, "Base.md", "BASE BODY");
+    let variant = root.join("rules/claude/Base.md");
+    fs::create_dir_all(variant.parent().unwrap()).unwrap();
+    fs::write(
+        variant,
+        "---\nmode: append\npaths:\n    - \"**/skills/**\"\n    - \"**/docs/**\"\n---\n",
+    )
+    .unwrap();
+
+    assemble(root);
+
+    let read = |provider: &str| {
+        fs::read_to_string(root.join("build").join(provider).join("rules/Base.md")).unwrap()
+    };
+    let claude = read("claude");
+    let (header, _) = claude
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .unwrap_or_else(|| panic!("the Claude rule has no metadata: {claude}"));
+    let metadata: serde_yaml::Value = serde_yaml::from_str(header).unwrap();
+    assert_eq!(metadata["paths"][0], "**/skills/**");
+    assert_eq!(metadata["paths"][1], "**/docs/**");
+    assert!(metadata.get("mode").is_none(), "{claude}");
+    assert!(claude.contains("BASE BODY"), "{claude}");
+    let gemini = read("gemini");
+    assert!(!gemini.contains("paths"), "{gemini}");
+}
+
+#[test]
 fn unsupported_overrides_leave_the_build_and_target_untouched() {
     let module = tempfile::tempdir().unwrap();
     let root = module.path();
