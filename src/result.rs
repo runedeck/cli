@@ -7,10 +7,21 @@ pub struct ActionResult {
     pub pruned: Vec<PrunedFile>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub studio: Option<StudioSummary>,
     /// What the install did to the harness hook tables, when the user
     /// config declares hooks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hooks: Option<HookSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct StudioSummary {
+    pub status: String,
+    pub harnesses: Vec<String>,
+    pub detail: String,
+    #[serde(default)]
+    pub changes: Vec<String>,
 }
 
 /// The hook tables after an install: `harness:event` for what was

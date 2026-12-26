@@ -27,7 +27,7 @@ pub const WIRING_MANIFEST_KEY: &str = ".rune-wiring";
 /// Render the generated block body from the deployed rule files. Rules land at
 /// `<rules_dir>/*.md`; each is inlined under an `##` heading named by its stem,
 /// sorted for a stable block. Returns `None` when no rules are present.
-pub fn render_block(rules_dir: &Path) -> Option<String> {
+pub fn render_block(rules_dir: &Path, preserve_studio_in: Option<&Path>) -> Option<String> {
     let mut rules: BTreeMap<String, String> = BTreeMap::new();
     let entries = fs::read_dir(rules_dir).ok()?;
     for entry in entries.flatten() {
@@ -40,6 +40,19 @@ pub fn render_block(rules_dir: &Path) -> Option<String> {
         };
         if let Ok(body) = fs::read_to_string(&path) {
             rules.insert(stem.to_string(), body);
+        }
+    }
+    if let Some(file) = preserve_studio_in {
+        rules.remove("UseMarkdownStudio");
+        if !rules.is_empty()
+            && !file.is_symlink()
+            && let Ok(previous) = fs::read_to_string(file)
+            && let Some((start, end)) = find_region(&previous, BEGIN_MARKER, END_MARKER)
+            && let Some((_, tail)) =
+                previous[start..end - END_MARKER.len()].split_once("\n## UseMarkdownStudio\n\n")
+        {
+            let rule = tail.split("\n## ").next().unwrap_or_default();
+            rules.insert("UseMarkdownStudio".into(), rule.to_owned());
         }
     }
     if rules.is_empty() {

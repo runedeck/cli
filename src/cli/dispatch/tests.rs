@@ -11,6 +11,26 @@ fn rune_root_uses_nearest_ancestor_with_module_yaml() {
     assert_eq!(rune_root_from(&child).expect("root"), root);
 }
 
+#[cfg(unix)]
+#[test]
+fn studio_resolution_requires_the_managed_launcher_even_outside_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = rune::folders::canonicalize(dir.path()).unwrap();
+    let link = home.join(".local/bin/rune-studio");
+    let store = home.join(".local/share/markdown-studio/rune");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let target = store.join("b".repeat(64)).join("rune-studio");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(installed_studio(&home).is_none());
+    std::fs::write(&target, "studio").unwrap();
+    assert_eq!(installed_studio(&home), Some(target.clone()));
+    let other = home.join("other");
+    std::fs::rename(&target, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &target).unwrap();
+    assert!(installed_studio(&home).is_none());
+}
+
 #[test]
 fn resolve_external_prefers_root_commands_then_extensions() {
     let dir = tempfile::tempdir().expect("tempdir");

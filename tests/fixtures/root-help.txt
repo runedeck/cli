@@ -14,6 +14,7 @@
     tui         [--source <DIR>] [--edit]                             Launch the terminal dashboard
     dashboard   [--source <DIR>] [--port <PORT>]                      Launch the read-only web dashboard
     install     [--source <DIR>] [--target <DIR>]                     Assemble and deploy rune content
+    studio      open <PATH> | desktop | doctor                        Review Markdown locally after rune install --studio-only
     review      list | export [--target <DIR>]                        Inspect or export TUI review comments
 
   Spec:
