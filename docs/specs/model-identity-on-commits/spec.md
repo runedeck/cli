@@ -19,6 +19,12 @@ The harness MUST use lowercase ASCII alphanumeric segments separated by hyphens.
 Identities MUST contain printable text without surrounding whitespace.
 Human authors MUST remain exact policy entries.
 
+#### Scenario: Models share a GitHub noreply address
+
+- **WHEN** the trusted policy lists two model identities with the same GitHub noreply address
+- **THEN** either model can author a commit and credit the other
+- **AND** the check rejects an unlisted identity that uses that address
+
 #### Scenario: Future version uses an existing harness
 
 - **WHEN** a commit uses `claude-fable-5.2` under an approved Claude domain

@@ -435,6 +435,29 @@ class RepositoryPolicyTests(unittest.TestCase):
     def setUp(self):
         self.policy = identity.load_policy(SCRIPT.parents[1] / "authors.yaml")
 
+    def test_machine_account_requires_an_exact_model_entry(self):
+        address = "354270077+abominable-intelligence@users.noreply.github.com"
+        astra = f"GPT 6.3 Astra (gpt-6.3-astra) <{address}>"
+        fable = f"Claude Fable 5.2 (claude-fable-5-2) <{address}>"
+        for author in (astra, fable):
+            with self.subTest(author=author):
+                identity.validate_identity(self.policy, author)
+                identity.validate_identity(self.policy, author, trailer=True)
+        self.assertNotEqual(
+            identity.identity_key(self.policy, astra),
+            identity.identity_key(self.policy, fable),
+        )
+        for invalid in (
+            astra.replace(address, "other@users.noreply.github.com"),
+            astra.replace("gpt-6.3-astra", "unlisted-model"),
+            fable.replace("Claude Fable 5.2", "Other"),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(identity.IdentityError):
+                    identity.validate_identity(self.policy, invalid)
+                with self.assertRaises(identity.IdentityError):
+                    identity.validate_identity(self.policy, invalid, trailer=True)
+
     def test_cursor_resolves_confirmed_fable_model(self):
         expected = model_identity(
             "claude-fable-5-1",

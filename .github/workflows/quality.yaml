@@ -126,7 +126,7 @@ jobs:
                   if [ -n "$MERGE_BASE" ]; then
                       from="$MERGE_BASE"
                       to="$MERGE_HEAD"
-                  elif [ -n "$PUSH_BEFORE" ] && ! printf '%s' "$PUSH_BEFORE" | grep -q '^0*$'; then
+                  elif [[ -n "$PUSH_BEFORE" && ! "$PUSH_BEFORE" =~ ^0+$ ]]; then
                       from="$PUSH_BEFORE"
                       to="$PUSH_SHA"
                   else

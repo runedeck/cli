@@ -48,8 +48,7 @@ jobs:
                   case "$fetch_url" in gh:*) fetch_url="https://github.com/${fetch_url#gh:}" ;; esac
 
                   if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-                      printf '%s' "$DISPATCH_TEMPLATE" \
-                          | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' \
+                      [[ "$DISPATCH_TEMPLATE" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
                           || { echo "invalid template repository: $DISPATCH_TEMPLATE"; exit 1; }
                       # A dispatch for another template must not advance this
                       # repository. The recorded source's owner/repo tail
@@ -100,7 +99,7 @@ jobs:
                           *-g[0-9a-f]*) pinned_hash=${recorded_commit##*-g} ;;
                           *) pinned_hash=$recorded_commit ;;
                       esac
-                      if printf '%s' "$pinned_hash" | grep -Eq '^[0-9a-f]{7,40}$'; then
+                      if [[ "$pinned_hash" =~ ^[0-9a-f]{7,40}$ ]]; then
                           main_sha=$(git ls-remote "$fetch_url" refs/heads/main | cut -f1) \
                               || { echo "could not read main on $recorded_source"; exit 1; }
                           case "$main_sha" in

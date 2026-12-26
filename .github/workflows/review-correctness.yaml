@@ -260,7 +260,7 @@ jobs:
                       || { echo "could not read the live labels; rerun the check"; exit 1; }
                   # skip: means the lane is out of scope for this pull request,
                   # so it clears whatever else happened.
-                  if printf '%s\n' "$labels" | grep -qx 'skip:runeseer'; then
+                  if grep -qx 'skip:runeseer' <<< "$labels"; then
                       echo "skip:runeseer present; this lane is out of scope for this pull request."
                       exit 0
                   fi
@@ -278,7 +278,7 @@ jobs:
                   # review is not: the lane emits one only when it comments
                   # inline or approves, so a round of carried or Low findings
                   # leaves none.
-                  if printf '%s\n' "$labels" | grep -qx 'ignore:runeseer'; then
+                  if grep -qx 'ignore:runeseer' <<< "$labels"; then
                       judged=$(verdict_comments | jq -r 'length') \
                           || { echo "could not read the pull request comments; rerun the check"; exit 1; }
                       if [ "$judged" != "0" ]; then

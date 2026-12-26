@@ -75,17 +75,17 @@ jobs:
                       echo "no protected paths touched; no specification is required."
                       exit 0
                   fi
-                  if printf '%s\n' "$files" | grep -qE "$spec_tree"; then
+                  if grep -qE "$spec_tree" <<< "$files"; then
                       echo "protected paths ship with a specification change."
                       exit 0
                   fi
                   labels=$(gh api --paginate "repos/${{ github.repository }}/issues/$PR_NUMBER/labels?per_page=100" \
                       --jq '[.[].name]' | jq -s -r 'add // [] | .[]') \
                       || { echo "could not read the live labels; rerun the check"; exit 1; }
-                  if printf '%s\n' "$labels" | grep -qx 'ignore:spec'; then
+                  if grep -qx 'ignore:spec' <<< "$labels"; then
                       body=$(gh api "repos/${{ github.repository }}/pulls/$PR_NUMBER" --jq '.body // ""') \
                           || { echo "could not read the pull request body; rerun the check"; exit 1; }
-                      if printf '%s\n' "$body" | grep -qE '^ignore:spec: .+'; then
+                      if grep -qE '^ignore:spec: .+' <<< "$body"; then
                           echo "ignore:spec allowed defect present with its reason."
                           exit 0
                       fi
