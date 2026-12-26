@@ -22,10 +22,14 @@ extend-exclude = [
 # characters), the gpg colon-listing record tag, the wrap-test fragment
 # in the comment panel tests, and the one misspelling the hook record
 # fixtures and proof scenes carry on purpose so the lint hook has a typo
-# to count.
-extend-ignore-re = ["[A-Z]{2} ?-->", "--> ?[A-Z]{2}", "[A-Z]{2}\\[", "\"fpr\"", "fpr:{9}", "[0-9a-f]{8,}", "\" worl\"", "refernce"]
+# to count, and the IPv6 neighbor-discovery types of the agent VM guard.
+extend-ignore-re = ["[A-Z]{2} ?-->", "--> ?[A-Z]{2}", "[A-Z]{2}\\[", "\"fpr\"", "fpr:{9}", "[0-9a-f]{8,}", "\" worl\"", "refernce", "nd-(neighbor|router)-(solicit|advert)"]
 
 [default.extend-words]
+# nftables keywords in the agent VM guard: the input and output interface
+# matches.
+iif = "iif"
+oif = "oif"
 # The TUI crate and the skateboarding fixture are spelled as upstream spells them.
 ratatui = "ratatui"
 tre = "tre"

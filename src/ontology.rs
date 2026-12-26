@@ -42,6 +42,31 @@ pub struct Config {
     /// Session capture: the data folder, the optional sources, and the
     /// sessions classified as work.
     pub capture: Capture,
+    /// Agent VMs: the VM tool that creates a new one, and the launch
+    /// profile of each harness, which names the hub and the key.
+    pub vm: Vm,
+}
+
+/// Agent VM settings for `rune vm`.
+#[derive(
+    Debug,
+    Clone,
+    Deserialize,
+    Serialize,
+    JsonSchema,
+    Default,
+    PartialEq,
+    Eq
+)]
+#[serde(default, deny_unknown_fields)]
+pub struct Vm {
+    /// The VM tool that creates a new VM: `lima`, the default.
+    pub tool: Option<String>,
+    /// One launch profile per harness, `claude` and `codex`: the name under
+    /// `launch.profiles.<harness>`. Its base URL is the hub, its `from_env`
+    /// key names the VM's key with `_VM_<ID>` appended, and its model is the
+    /// one the hub must list.
+    pub profiles: HashMap<String, String>,
 }
 
 /// Session capture settings for `rune session capture` and `rune session sweep`.
@@ -502,6 +527,8 @@ pub struct ResolvedConfig {
     pub theme: Option<ThemeConfig>,
     #[serde(skip)]
     pub capture: Capture,
+    #[serde(skip)]
+    pub vm: Vm,
 }
 
 impl ResolvedConfig {
@@ -973,6 +1000,7 @@ fn resolve_config(config: &Config, env: &dyn Fn(&str) -> Option<String>) -> Reso
         bench: config.bench.clone(),
         theme: config.theme.clone(),
         capture: config.capture.clone(),
+        vm: config.vm.clone(),
     }
 }
 

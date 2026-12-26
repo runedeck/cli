@@ -62,6 +62,7 @@
     queue       post <TOOL> --session <ID> [MESSAGE] | read | list    Post and read messages between sessions
     session     capture --harness <NAME> | sweep | debt               Copy harness sessions into the data folder, list capture debt
     interface   list | status <NAME> | enable <NAME> --dry-run        List interfaces, and show what enable would write
+    vm          up <NAME> [--pair] | doctor <NAME> | stop <NAME>      Create, check and connect agent VMs
     completion  install [SHELL] | print <SHELL>                       Shell completions (bash|zsh|fish|nushell)
 
   Quick start:

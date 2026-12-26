@@ -1,0 +1,25 @@
+# The program versions and artifact digests that `rune vm up` copies into a
+# new instance's params. A VM keeps the pins it was created with. Each value
+# comes from the source named beside it.
+#
+# Claude Code: downloads.claude.ai/claude-code-releases/<version>/manifest.json,
+#   platforms linux-arm64 and linux-x64, field checksum.
+# Codex: the GitHub release rust-v<version> of openai/codex, assets
+#   codex-<arch>-unknown-linux-musl.tar.gz and
+#   codex-code-mode-host-<arch>-unknown-linux-musl.tar.gz, field digest.
+# T3 Code: the GitHub release v<version> of pingdotgg/t3code, file SHA256SUMS,
+#   archives t3-<version>-linux-arm64.tar.gz and t3-<version>-linux-x64.tar.gz.
+runeClaudeVersion: "2.1.331"
+runeClaudeSha256Arm64: "3e5afea76cf6ed53f42076d8b175c4ee3d9ab34cd9b90452da115d21ad0d5d31"
+runeClaudeSha256X64: "4c00839cf46beb2b38ec310105f2d538f7f9321fe46c636299b74bcab94626b1"
+runeCodexVersion: "0.173.0"
+runeCodexSha256Arm64: "a85c2cbc13783d191e1828c2474e86099a6d9350dddff42aa5fd88b6d07c39cc"
+runeCodexSha256X64: "9f2e6e3cc1979d74c262aab702db9c1140d3c7480594e7bc02955544ccd24619"
+runeCodexHostSha256Arm64: "7cfb7a5aa5d80639a0986cb1b4efc12c73468aaf5cf8dbf381c4c1badb60305b"
+runeCodexHostSha256X64: "637c7ff464ad1fc2bc5f21cafb4ceef4a638f9d247f762b754d295bb10faa61d"
+runeT3Version: "0.1.13"
+runeT3Sha256Arm64: "c553c17db07030d032808989427db5022bf04027ebcec2218c69fb1a5fa1377f"
+runeT3Sha256X64: "64e0f8446d3f618b157d4e5a0a6808ab3c8bf1a1b3e44eab3100e554be05e5d7"
+# Empty: packages come from the archive of the day. The snapshot needs a run
+# that proves apt's snapshot option in the guest image.
+runeAptSnapshot: ""

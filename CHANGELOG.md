@@ -23,6 +23,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - Add `rune sign queue --tag <TAG> <COMMIT> --receipt <FILE>`, which queues a release tag for the owner's key.
 - Sign a queued tag at `rune sign next` and `rune sign all`, verify it against `KEYS`, and push it to `origin`.
 - Add `--tag <TAG>` to `rune sign show` and `rune sign drop`, which selects a tag request.
+- Add `rune vm up NAME`, which creates, prepares, checks and connects a Lima agent VM from a template that rune embeds.
+- Add `rune vm doctor`, `rune vm stop` and `rune vm`, which check, hold and list agent VMs. Every start refuses a host folder or a changed configuration.
 
 ### Changed
 

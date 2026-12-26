@@ -1207,6 +1207,29 @@
       "type": "string | null"
     },
     {
+      "default": {
+        "profiles": {},
+        "tool": null
+      },
+      "key": "vm",
+      "type": "object"
+    },
+    {
+      "default": {},
+      "key": "vm.profiles",
+      "type": "object"
+    },
+    {
+      "default": null,
+      "key": "vm.profiles.*",
+      "type": "string"
+    },
+    {
+      "default": null,
+      "key": "vm.tool",
+      "type": "string | null"
+    },
+    {
       "default": {},
       "key": "watch",
       "type": "object"
