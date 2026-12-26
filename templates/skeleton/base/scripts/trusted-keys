@@ -57,7 +57,7 @@ import_pinned() {
     # Every primary and subkey fingerprint, colon-delimited.
     listing=$("$gpg_program" --homedir "$scratch" --batch --no-autostart --with-colons --with-subkey-fingerprint --fingerprint 2>/dev/null \
         | awk -F: '$1 == "fpr" { print $10 }')
-    if ! printf '%s\n' "$listing" | grep -Fxq "$pin"; then
+    if ! grep -Fxq -- "$pin" <<< "$listing"; then
         command rm -rf "$scratch"; return 1
     fi
     "$gpg_program" --homedir "$scratch" --batch --no-autostart --export 2>/dev/null \

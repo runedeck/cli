@@ -49,7 +49,7 @@ tool_matches_version() {
     local expected_version=$2
     command_exists "$command_name" || return 1
     version_output "$command_name" \
-        | grep -Eq "(^|[^0-9])${expected_version//./\\.}([^0-9]|$)"
+        | grep -E "(^|[^0-9])${expected_version//./\\.}([^0-9]|$)" > /dev/null
 }
 
 all_tools_match() {
