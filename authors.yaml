@@ -3,6 +3,8 @@
 # See docs/specs/model-identity-on-commits/spec.md for the contract.
 authors:
     - Martin Zeman <N4M3Z@users.noreply.github.com>
+    - Claude Fable 5.2 (claude-fable-5-2) <354270077+abominable-intelligence@users.noreply.github.com>
+    - GPT 6.3 Astra (gpt-6.3-astra) <354270077+abominable-intelligence@users.noreply.github.com>
     - Claude (claude) <claude@claude.noreply.nexus.local>
     - Claude Fable 5 (claude-fable-5) <claude-fable-5@claude.noreply.nexus.local>
     - Claude Opus 5 (claude-opus-5) <claude-opus-5@claude.noreply.nexus.local>
