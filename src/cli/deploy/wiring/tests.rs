@@ -76,7 +76,7 @@ fn render_block_inlines_sorted_rules() {
     std::fs::write(dir.path().join("Beta.md"), "beta body\n").expect("beta");
     std::fs::write(dir.path().join("Alpha.md"), "alpha body\n").expect("alpha");
     std::fs::write(dir.path().join("ignore.txt"), "not a rule\n").expect("txt");
-    let block = render_block(dir.path()).expect("block");
+    let block = render_block(dir.path(), None).expect("block");
     let alpha = block.find("## Alpha").expect("alpha heading");
     let beta = block.find("## Beta").expect("beta heading");
     assert!(alpha < beta, "rules sorted by name");
@@ -85,9 +85,38 @@ fn render_block_inlines_sorted_rules() {
 }
 
 #[test]
+fn home_wiring_keeps_the_enrolled_rule_across_module_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules");
+    std::fs::create_dir(&rules).unwrap();
+    let profile = dir.path().join("AGENTS.md");
+    let before = compose(
+        "My text.",
+        "# Rules\n\n## UseMarkdownStudio\n\nKeep me.\n\n## Zulu\n\nOld.\n",
+    );
+    std::fs::write(&profile, &before).unwrap();
+    std::fs::write(rules.join("Next.md"), "New.").unwrap();
+    let merged = render_block(&rules, Some(&profile)).unwrap();
+    assert!(merged.contains("## Next\n\nNew."));
+    assert!(merged.contains("## UseMarkdownStudio\n\nKeep me."));
+    assert!(!merged.contains("Old."));
+    std::fs::write(rules.join("UseMarkdownStudio.md"), "Other instructions.").unwrap();
+    assert_eq!(render_block(&rules, Some(&profile)).unwrap(), merged);
+    let mut generated = compose("My text.", &merged);
+    generated.push_str("\n## Private\n\nMy notes.");
+    std::fs::write(&profile, generated).unwrap();
+    assert_eq!(render_block(&rules, Some(&profile)).unwrap(), merged);
+    assert!(
+        render_block(&rules, None)
+            .unwrap()
+            .contains("Other instructions.")
+    );
+}
+
+#[test]
 fn render_block_is_none_without_rules() {
     let dir = tempfile::tempdir().expect("tempdir");
-    assert!(render_block(dir.path()).is_none());
+    assert!(render_block(dir.path(), None).is_none());
 }
 
 #[test]

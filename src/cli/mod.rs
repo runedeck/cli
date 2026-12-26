@@ -479,7 +479,15 @@ enum Command {
         cd ~/Modules/rune-core && rune install --target ~\n  \
         \n  \
         # Install a specific rune source for opencode only\n  \
-        rune install --source ~/Modules/rune-core --target ~ --provider opencode\n\n\
+        rune install --source ~/Modules/rune-core --target ~ --provider opencode\n  \
+        \n  \
+        # Preview Markdown Studio for all existing home profiles\n  \
+        rune install --studio-only --dry-run\n\n\
+        MARKDOWN STUDIO:\n  \
+        Home installs use the installed Mac app or a trusted Studio package.\n  \
+        Use --studio-only for existing clients. Select antigravity, claude, codex,\n  \
+        cursor, gemini, grok, opencode or pi with --provider. Omit it for all.\n  \
+        After setup, run rune studio doctor or rune studio open FILE.\n\n\
         TARGET LAYOUT:\n  \
         --target <DIR> deploys each provider to <DIR>/<provider-target>:\n    \
         claude   → <DIR>/.claude\n    \
@@ -489,6 +497,9 @@ enum Command {
         Without --target, providers deploy under the current directory. \
         In consumer mode (.rune present at --source), --target defaults to --source.")]
     Install {
+        #[command(flatten)]
+        studio: install::studio::Options,
+
         /// Rune source or consumer target root to install from. Defaults to `.`.
         #[arg(long, value_name = "DIR", default_value = ".")]
         source: String,
@@ -499,9 +510,11 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         target: Option<String>,
 
-        /// Deploy only the named provider(s). Repeatable.
-        /// Available: claude, codex, gemini, opencode.
-        #[arg(long, value_name = "NAME")]
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Select a provider (claude, codex, gemini, opencode) or a Studio client with --studio-only. Repeat for more"
+        )]
         provider: Vec<String>,
 
         /// Overwrite user-modified files
@@ -518,8 +531,10 @@ enum Command {
         #[arg(long)]
         no_prune: bool,
 
-        /// Show what would be pruned without moving files.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Preview deployment, pruning and Studio setup without changing the target"
+        )]
         dry_run: bool,
 
         /// Continue even when the source git checkout is behind origin/main or
@@ -2234,6 +2249,20 @@ pub fn run() -> i32 {
             );
         }
         Command::Install {
+            studio,
+            provider,
+            dry_run,
+            verbose,
+            ..
+        } if studio.studio_only => {
+            verbose_files = verbose;
+            (
+                install::studio::standalone(&studio, &provider, dry_run),
+                if dry_run { "planned" } else { "deployed" },
+            )
+        }
+        Command::Install {
+            studio,
             source,
             target,
             provider,
@@ -2280,9 +2309,9 @@ pub fn run() -> i32 {
                     model.as_deref(),
                     allow_stale,
                     strict,
-                    true,
+                    Some(&studio),
                 ),
-                "deployed",
+                if dry_run { "planned" } else { "deployed" },
             )
         }
         Command::Assemble { source, model } => (
@@ -2968,6 +2997,12 @@ fn flow_help(help: &mut String) {
         "install",
         "[--source <DIR>] [--target <DIR>]",
         "Assemble and deploy rune content",
+    );
+    help_command(
+        help,
+        "studio",
+        "open <PATH> | desktop | doctor",
+        "Review Markdown locally after rune install --studio-only",
     );
     help_command(
         help,

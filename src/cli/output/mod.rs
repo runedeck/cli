@@ -15,6 +15,12 @@ pub fn print(result: &ActionResult, json_output: bool, verb: &str, verbose: bool
 
     println!();
     print_providers(&grouped, result, verbose);
+    if let Some(report) = &result.studio {
+        println!("   Markdown Studio · {} · {}", report.status, report.detail);
+        if !report.harnesses.is_empty() {
+            println!("     {}", report.harnesses.join(", "));
+        }
+    }
     print_hooks(result);
     print_warnings(result);
     print_errors(result);

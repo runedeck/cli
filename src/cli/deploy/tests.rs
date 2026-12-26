@@ -344,6 +344,7 @@ fn deploy_provider_files_only_prefix_filters_deployment() {
         false,
         false,
         Some("skills/Alpha/"),
+        None,
     )
     .unwrap();
 
@@ -475,6 +476,7 @@ impl CodexSkillFixture {
             "codex",
             false,
             false,
+            None,
             None,
         )
         .unwrap();
@@ -1132,6 +1134,7 @@ fn codex_migration_recovers_failed_copy_and_retries_without_foreign_loss() {
             false,
             false,
             None,
+            None,
         )
         .unwrap_err();
         assert!(error.message().contains("cannot copy"));
@@ -1253,6 +1256,7 @@ fn failed_provenance_copy_does_not_claim_a_complete_replacement() {
         "codex",
         false,
         false,
+        None,
         None,
     )
     .unwrap_err();

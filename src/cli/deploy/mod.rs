@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::cli::config;
+use crate::cli::install::studio;
 
 pub(crate) mod evidence;
 mod migration;
@@ -36,9 +37,38 @@ pub fn execute(
     requested_providers: &[String],
     force: bool,
     prune: bool,
+    interactive: bool,
+    dry_run: bool,
+    only: Option<&str>,
+) -> Result<ActionResult, Error> {
+    execute_install(
+        path,
+        target,
+        requested_providers,
+        force,
+        prune,
+        interactive,
+        dry_run,
+        only,
+        None,
+    )
+}
+
+#[allow(
+    clippy::fn_params_excessive_bools,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
+pub(crate) fn execute_install(
+    path: &str,
+    target: Option<&str>,
+    requested_providers: &[String],
+    force: bool,
+    prune: bool,
     _interactive: bool,
     dry_run: bool,
     only: Option<&str>,
+    options: Option<&studio::Options>,
 ) -> Result<ActionResult, Error> {
     // A scoped deploy leaves everything else at the target alone: pruning
     // against a filtered key set would quarantine the rest of the module.
@@ -129,6 +159,20 @@ pub fn execute(
         only,
         force,
     )?;
+    let studio = options
+        .map(|settings| {
+            studio::Plan::prepare(
+                settings,
+                module_root,
+                effective_target,
+                &providers,
+                !requested_providers.is_empty(),
+                only,
+            )
+        })
+        .transpose()?
+        .flatten();
+    let sessions = studio.as_ref();
     let migration = migration::MigrationPlan::prepare(
         module_root,
         effective_target,
@@ -214,6 +258,7 @@ pub fn execute(
                 force,
                 dry_run,
                 only,
+                sessions,
             )?;
         }
 
@@ -237,6 +282,9 @@ pub fn execute(
             // Whole legacy skills are retired only after the replacement succeeds.
             if let Some(plan) = &migration {
                 plan.protect_legacy(&target_base, &existing_manifest, &mut deployed_keys);
+            }
+            if sessions.is_some() {
+                deployed_keys.insert(studio::RULE.to_owned());
             }
             if prune {
                 prune_stale_files(
@@ -281,6 +329,7 @@ pub fn execute(
                     &target_base,
                     &mut existing_manifest,
                     &mut result,
+                    sessions,
                 )?;
             }
             if !dry_run {
@@ -302,6 +351,10 @@ pub fn execute(
 
     if let Some(recovery) = recovery {
         recovery.commit();
+    }
+
+    if let Some(plan) = studio {
+        plan.finish(&mut result, dry_run)?;
     }
 
     if !dry_run {
@@ -346,6 +399,7 @@ fn wire_harness_rules(
     target_base: &Path,
     manifest_entries: &mut HashMap<String, manifest::ManifestEntry>,
     result: &mut ActionResult,
+    sessions: Option<&studio::Plan>,
 ) -> Result<(), Error> {
     let deploy_rules = provider_config.deploy.as_deref().unwrap_or_default();
     if !deploy_rules.iter().any(|rule| rule == "rulesync") {
@@ -359,16 +413,14 @@ fn wire_harness_rules(
     let rules_dir = build_provider_dir.join("rules");
 
     match provider_config.default_target() {
-        ".codex" => {
-            if let Some(block) = wiring::render_block(&rules_dir) {
-                let file = target_base.join("AGENTS.md");
-                wiring::write_block(&file, &block)?;
-                record_wiring(manifest_entries, result, &file, &block);
-            }
-        }
-        ".gemini" => {
-            if let Some(block) = wiring::render_block(&rules_dir) {
-                let file = target_base.join("GEMINI.md");
+        provider @ (".codex" | ".gemini") => {
+            let file = target_base.join(if provider == ".codex" {
+                "AGENTS.md"
+            } else {
+                "GEMINI.md"
+            });
+            if let Some(block) = wiring::render_block(&rules_dir, sessions.map(|_| file.as_path()))
+            {
                 wiring::write_block(&file, &block)?;
                 record_wiring(manifest_entries, result, &file, &block);
             }
@@ -441,7 +493,7 @@ fn canonical_metadata_path(path: &Path, root: &Path) -> Result<(), Error> {
 /// Whether a manifest key falls under an `--only` prefix. A prefix ending in
 /// `/` or `.` matches literally; a bare prefix (`skills/Alpha`) matches only
 /// at a path or extension boundary, so `skills/AlphaOther/` stays untouched.
-fn only_matches(manifest_key: &str, prefix: &str) -> bool {
+pub(crate) fn only_matches(manifest_key: &str, prefix: &str) -> bool {
     // Providers rename runes during assembly (gemini slugifies
     // SecurityArchitect to security-architect); compare shapes that survive
     // the rename: lowercase with separators dropped.
@@ -481,6 +533,7 @@ fn deploy_provider_kind_files(
     force: bool,
     dry_run: bool,
     only: Option<&str>,
+    sessions: Option<&studio::Plan>,
 ) -> Result<(), Error> {
     let files = collect_files_recursive(kind_dir)?;
 
@@ -495,6 +548,10 @@ fn deploy_provider_kind_files(
         // A manifest key has `/` between its parts on every platform.
         let relative = manifest::slash_lossy(relative);
         let manifest_key = format!("{kind}/{relative}");
+        if manifest_key == studio::RULE && sessions.is_some() {
+            deployed_keys.insert(manifest_key);
+            continue;
+        }
         if only.is_some_and(|prefix| !only_matches(&manifest_key, prefix)) {
             continue;
         }

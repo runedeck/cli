@@ -363,7 +363,7 @@ impl CastEditor {
             None,
             false,
             false,
-            true,
+            Some(&crate::cli::install::studio::Options::default()),
         ) {
             Ok(result) => {
                 self.status = install_result_status(&result);

@@ -104,7 +104,7 @@ pub fn execute(path: &str, embed: bool) -> Result<ActionResult, Error> {
         None,
         true,
         false,
-        false,
+        None,
     )?;
     result.installed.clear();
     result.skipped.clear();

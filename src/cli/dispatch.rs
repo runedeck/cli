@@ -31,6 +31,12 @@ fn external_with_context(args: &[OsString], cwd: &Path) -> Result<i32, String> {
     let command_name = format!("rune-{verb_text}");
 
     let Some(executable) = resolve_external(&command_name, &root, &config.extensions) else {
+        if verb_text == "studio" {
+            return Err(
+                "Install the Mac app or a Studio package, then run rune install --studio-only."
+                    .into(),
+            );
+        }
         eprintln!("error: unknown command 'rune {verb_text}' (no rune-{verb_text} script found)");
         return Ok(2);
     };
@@ -70,6 +76,12 @@ pub(crate) fn resolve_external(
     root: &Path,
     extensions: &[PathBuf],
 ) -> Option<PathBuf> {
+    if command_name == "rune-studio"
+        && let Some(home) = rune::folders::home_dir()
+        && let Some(studio) = installed_studio(&home)
+    {
+        return Some(studio);
+    }
     let local = root.join("commands").join(command_name);
     if local.is_file() {
         return Some(local);
@@ -81,6 +93,21 @@ pub(crate) fn resolve_external(
         }
     }
     resolve_on_path(command_name)
+}
+
+fn installed_studio(home: &Path) -> Option<PathBuf> {
+    let home = rune::folders::canonicalize(home).ok()?;
+    let link = home.join(".local/bin/rune-studio");
+    let target = link.read_link().ok()?;
+    let parent = target.parent()?;
+    let id = parent.file_name()?.to_str()?;
+    (id.len() == 64
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && parent.parent()? == home.join(".local/share/markdown-studio/rune")
+        && target.file_name()? == "rune-studio"
+        && target.is_file()
+        && rune::folders::canonicalize(&target).ok()? == target)
+        .then_some(target)
 }
 
 fn resolve_on_path(command_name: &str) -> Option<PathBuf> {

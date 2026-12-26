@@ -60,6 +60,7 @@ fn group_by_provider_groups_installed_files() {
         pruned: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
+        studio: None,
         hooks: None,
     };
 
@@ -81,6 +82,7 @@ fn group_by_provider_includes_skipped_files() {
         pruned: Vec::new(),
         warnings: Vec::new(),
         errors: Vec::new(),
+        studio: None,
         hooks: None,
     };
 
@@ -99,6 +101,7 @@ fn group_by_provider_includes_pruned_files() {
         }],
         warnings: Vec::new(),
         errors: Vec::new(),
+        studio: None,
         hooks: None,
     };
 

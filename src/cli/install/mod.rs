@@ -7,6 +7,8 @@ use super::assemble;
 use super::config;
 use super::deploy;
 
+pub(crate) mod studio;
+
 struct StaleSource {
     trunk: String,
     commits_behind: usize,
@@ -33,9 +35,9 @@ pub fn execute(
     model: Option<&str>,
     allow_stale: bool,
     strict: bool,
-    fire_events: bool,
+    user: Option<&studio::Options>,
 ) -> Result<ActionResult, Error> {
-    let retry_command = install_command(
+    let mut retry_command = install_command(
         path,
         target,
         requested_providers,
@@ -48,9 +50,12 @@ pub fn execute(
         true,
         strict,
     );
+    if let Some(options) = user {
+        options.retry(&mut retry_command);
+    }
     let warnings = warn_or_block_stale_source(Path::new(path), allow_stale, &retry_command)?;
     assemble::execute_with_options(path, requested_providers, model)?;
-    let mut result = deploy::execute(
+    let mut result = deploy::execute_install(
         path,
         target,
         requested_providers,
@@ -59,8 +64,10 @@ pub fn execute(
         interactive,
         dry_run,
         only,
+        user,
     )?;
     result.warnings.extend(warnings);
+    let fire_events = user.is_some();
     // Only a user install fires plugin events: internal staging
     // callers (release) pass fire_events false.
     if fire_events && !dry_run {
